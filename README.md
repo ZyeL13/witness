@@ -230,3 +230,5 @@ downgrade scoping, AST gaps, root `test_paths`, docker construction).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+<!-- proof PR: harmless documentation clarification -->
