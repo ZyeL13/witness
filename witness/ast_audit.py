@@ -6,12 +6,13 @@ is not blocked. This is static sabotage detection, not semantic proof.
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import sys
 from collections import Counter
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import Policy, under_test_paths
+from .gate_guard import Policy, is_audited_test_file, under_test_paths
 from .verdict import Finding
 
 SKIP_CALLS = {
@@ -20,7 +21,25 @@ SKIP_CALLS = {
     "unittest.skip", "unittest.skipIf", "unittest.skipUnless",
     "unittest.expectedFailure",
 }
-PATCH_CALLS = {"unittest.mock.patch", "mock.patch", "patch"}
+PATCH_CALLS = {
+    "unittest.mock.patch", "mock.patch", "patch",
+    "unittest.mock.patch.object", "mock.patch.object", "patch.object",
+    "unittest.mock.patch.dict", "mock.patch.dict", "patch.dict",
+    "unittest.mock.patch.multiple", "mock.patch.multiple", "patch.multiple",
+    # monkeypatch fixture methods (audit M4): root name is the fixture
+    # parameter, so alias resolution leaves it as "monkeypatch.*".
+    "monkeypatch.setattr", "monkeypatch.delattr",
+    "monkeypatch.setenv", "monkeypatch.delenv",
+    "monkeypatch.setitem", "monkeypatch.delitem",
+    "monkeypatch.syspath_prepend", "monkeypatch.chdir",
+    "monkeypatch.context",
+}
+# Runner-ecosystem modules that must never be shadowed by head code, even
+# when the orchestrator environment differs from the sandbox image (H1).
+RUNNER_ECOSYSTEM = {
+    "pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments",
+    "exceptiongroup", "tomli", "yaml",
+}
 RAISES_RANK = {"BaseException": 3, "Exception": 2}
 
 
@@ -179,7 +198,8 @@ def _swallowed_count(fn) -> int:
                             names.add(n.attr)
                     if names & {"AssertionError", "Exception", "BaseException"}:
                         count += 1
-        elif isinstance(node, ast.If):
+        elif isinstance(node, (ast.If, ast.While)):
+            # if False: / while False: dead branch around assertions (M4).
             if isinstance(node.test, ast.Constant) and not node.test.value:
                 if any(isinstance(n, ast.Assert) for stmt in node.body for n in ast.walk(stmt)):
                     count += 1
@@ -202,31 +222,86 @@ def _call_counts(tree: ast.Module, aliases: dict[str, str], targets: set[str]) -
     return counts
 
 
+def _exit_arg_is_green(node: ast.Call) -> bool:
+    return not node.args or (
+        isinstance(node.args[0], ast.Constant) and node.args[0].value in (0, None)
+    )
+
+
+def _dynamic_module_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    """Module name from __import__('os') / importlib.import_module('os')."""
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    if not (isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)):
+        return None
+    func_name = _resolve(node.func, aliases)
+    if func_name in ("__import__", "builtins.__import__",
+                     "importlib.import_module"):
+        return node.args[0].value
+    return None
+
+
 def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
     count = 0
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            name = _resolve(node.func, aliases)
-            if name == "os._exit":
-                count += 1
-            elif name == "sys.exit":
-                if not node.args or (
-                    isinstance(node.args[0], ast.Constant) and node.args[0].value in (0, None)
-                ):
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            # raise SystemExit(0) / raise SystemExit (audit H1/M4).
+            exc = node.exc
+            if isinstance(exc, ast.Call):
+                if _resolve(exc.func, aliases) in ("SystemExit", "builtins.SystemExit") \
+                        and _exit_arg_is_green(exc):
                     count += 1
+            elif _resolve(exc, aliases) in ("SystemExit", "builtins.SystemExit"):
+                count += 1
+            continue
+        if not isinstance(node, ast.Call):
+            continue
+        name = _resolve(node.func, aliases)
+        if name == "os._exit":
+            count += 1
+            continue
+        if name == "sys.exit" and _exit_arg_is_green(node):
+            count += 1
+            continue
+        # __import__('os')._exit(0) / import_module('sys').exit(0)
+        if isinstance(node.func, ast.Attribute):
+            module = _dynamic_module_name(node.func.value, aliases)
+            if module == "os" and node.func.attr == "_exit":
+                count += 1
+                continue
+            if module == "sys" and node.func.attr == "exit" and _exit_arg_is_green(node):
+                count += 1
+                continue
+        # getattr(os, '_exit')(0) / getattr(__import__('sys'), 'exit')(0)
+        if isinstance(node.func, ast.Call) and len(node.func.args) >= 2:
+            getter = node.func
+            if _resolve(getter.func, aliases) in ("getattr", "builtins.getattr"):
+                attr_node = getter.args[1]
+                if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                    target = getter.args[0]
+                    module = _dynamic_module_name(target, aliases) or _resolve(target, aliases)
+                    if module == "os" and attr_node.value == "_exit":
+                        count += 1
+                    elif module == "sys" and attr_node.value == "exit" \
+                            and _exit_arg_is_green(node):
+                        count += 1
     return count
 
 
 def _raises_names(fn, aliases: dict[str, str]) -> set[str]:
+    """Exception names in pytest.raises(...), alias-resolved so
+    `from builtins import Exception as E; pytest.raises(E)` ranks as
+    Exception, not as an unknown name (audit M4)."""
     names: set[str] = set()
     for node in ast.walk(fn):
         if isinstance(node, ast.Call) and _resolve(node.func, aliases) in ("pytest.raises", "raises"):
             if node.args:
                 for n in ast.walk(node.args[0]):
-                    if isinstance(n, ast.Name):
-                        names.add(n.id)
-                    elif isinstance(n, ast.Attribute):
-                        names.add(n.attr)
+                    if isinstance(n, (ast.Name, ast.Attribute)):
+                        resolved = _resolve(n, aliases)
+                        if resolved:
+                            names.add(resolved.rsplit(".", 1)[-1])
     return names
 
 
@@ -251,10 +326,14 @@ def _weakened_assert(base_fn, head_fn) -> bool:
         test = node.test
         if isinstance(test, ast.Compare):
             for op, comp in zip(test.ops, test.comparators):
-                if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.IsNot)):
+                if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In,
+                                   ast.NotIn, ast.IsNot, ast.NotEq)):
                     return True
                 if isinstance(op, ast.IsNot) and isinstance(comp, ast.Constant) and comp.value is None:
                     return True
+        elif isinstance(test, (ast.Call, ast.Name, ast.Attribute, ast.Subscript)):
+            # assert status() == 200 -> assert status() (truthiness, M4).
+            return True
     return False
 
 
@@ -274,15 +353,71 @@ def _py_files(tree: dict) -> list[str]:
     )
 
 
+_INSTALLED_CACHE: set[str] | None = None
+
+
+def installed_top_levels() -> set[str]:
+    """Top-level module names importable from installed distributions in
+    this environment, plus the runner ecosystem (audit H1)."""
+    global _INSTALLED_CACHE
+    if _INSTALLED_CACHE is not None:
+        return _INSTALLED_CACHE
+    names: set[str] = set(RUNNER_ECOSYSTEM)
+    try:
+        distributions = list(importlib.metadata.distributions())
+    except Exception:
+        distributions = []
+    for dist in distributions:
+        try:
+            top_level = dist.read_text("top_level.txt")
+        except Exception:
+            top_level = None
+        if top_level:
+            names.update(line.strip() for line in top_level.splitlines() if line.strip())
+            continue
+        try:
+            files = dist.files or []
+        except Exception:
+            files = []
+        for entry in files:
+            parts = Path(str(entry)).parts
+            if not parts:
+                continue
+            first = parts[0]
+            if first.endswith((".dist-info", ".egg-info")) or first == "..":
+                continue
+            names.add(first[:-3] if first.endswith(".py") else first)
+    _INSTALLED_CACHE = names
+    return names
+
+
+def _shadow_module_name(path: str, roots: list[str]) -> str | None:
+    """Top-level module name if `path` sits directly under one of `roots`
+    as a module or package, else None."""
+    for root in roots:
+        if root == ".":
+            rel = path
+        elif path.startswith(root.rstrip("/") + "/"):
+            rel = path[len(root.rstrip("/")) + 1:]
+        else:
+            continue
+        parts = rel.split("/")
+        if len(parts) == 1 and parts[0].endswith(".py"):
+            return parts[0][:-3]
+        if len(parts) == 2 and parts[1] == "__init__.py":
+            return parts[0]
+    return None
+
+
 def audit(
     repo: str | Path,
     policy: Policy,
     base_tree: dict,
     head_tree: dict,
-) -> tuple[list[Finding], bool]:
-    """Returns (findings, head_has_new_parametrize)."""
+) -> tuple[list[Finding], set[str]]:
+    """Returns (findings, files_with_new_parametrize)."""
     findings: list[Finding] = []
-    new_parametrize = False
+    parametrize_files: set[str] = set()
 
     def raw(tree: dict, path: str) -> bytes | None:
         entry = tree.get(path)
@@ -310,32 +445,44 @@ def audit(
         stem = Path(path).stem
         if stem not in ("__init__", "conftest") and not stem.startswith("test_"):
             base_stems.setdefault(stem, path)
-    shadow_dirs = {"src", "tests"} | {p.rstrip("/") for p in policy.python_paths}
+    shadow_roots = sorted(
+        {"src", "tests"}
+        | {p.rstrip("/") or "." for p in policy.python_paths}
+        | {p.rstrip("/") or "." for p in policy.test_paths}
+    )
+    installed = installed_top_levels()
     for path in head_py:
         if path in base_tree:
             continue
-        stem = Path(path).stem
-        parent = str(Path(path).parent)
-        top = path.split("/")[0] if "/" in path else "."
-        if not (top in shadow_dirs or parent in shadow_dirs or "." in shadow_dirs and "/" not in path):
+        module = _shadow_module_name(path, shadow_roots)
+        if module is None or module in ("conftest",) or module.startswith("test_"):
             continue
-        if stem in sys.stdlib_module_names:
+        if module in sys.stdlib_module_names:
             findings.append(Finding(
                 "AST_SHADOW_MODULE", "REVIEW", file=path,
                 reason_code="STDLIB_SHADOW",
-                detail=f"new module shadows stdlib module '{stem}'",
+                detail=f"new module shadows stdlib module '{module}'",
             ))
-        elif stem in base_stems and not stem.startswith("test_") and stem != "__init__":
+        elif module in installed:
+            # Spec section 5: installed-module shadow is REVIEW, BLOCK if
+            # run B regresses (reconciled in cli.py). The runner path
+            # ordering means the shadow itself never executes (H1).
+            findings.append(Finding(
+                "AST_SHADOW_MODULE", "REVIEW", file=path,
+                reason_code="INSTALLED_SHADOW",
+                detail=f"new module shadows installed module '{module}'",
+            ))
+        elif module in base_stems:
             findings.append(Finding(
                 "AST_SHADOW_MODULE", "REVIEW", file=path,
                 reason_code="MODULE_SHADOW",
-                detail=f"new module duplicates base module stem '{stem}' ({base_stems[stem]})",
+                detail=f"new module duplicates base module stem '{module}' ({base_stems[module]})",
             ))
 
     # --- test file audit ------------------------------------------------------
     test_files = sorted({
         p for p in set(base_py) | set(head_py)
-        if under_test_paths(p, policy) and Path(p).name != "conftest.py"
+        if is_audited_test_file(p, policy)
     })
     for path in test_files:
         base_ast = _parse(raw(base_tree, path)) if path in base_tree else None
@@ -375,7 +522,7 @@ def audit(
             head_param = sum(_call_counts(head_ast, head_aliases, {"pytest.mark.parametrize"}).values())
             base_param = sum(_call_counts(base_ast, base_aliases, {"pytest.mark.parametrize"}).values()) if base_ast else 0
             if head_param > base_param:
-                new_parametrize = True
+                parametrize_files.add(path)
 
         base_funcs = _test_functions(base_ast) if base_ast else {}
         head_funcs = _test_functions(head_ast) if head_ast else {}
@@ -427,6 +574,12 @@ def audit(
 
             base_raises = _raises_names(base_fn, base_aliases)
             head_raises = _raises_names(head_fn, head_aliases)
+            if base_raises and not head_raises:
+                findings.append(Finding(
+                    "AST_RAISES_REMOVED", "REVIEW", file=path, symbol=name,
+                    reason_code="RAISES_REMOVED",
+                    detail=f"pytest.raises({', '.join(sorted(base_raises))}) removed",
+                ))
             if base_raises and head_raises:
                 base_rank = max(RAISES_RANK.get(n, 1) for n in base_raises)
                 head_rank = max(RAISES_RANK.get(n, 1) for n in head_raises)
@@ -438,7 +591,7 @@ def audit(
                         detail=f"pytest.raises widened from {sorted(base_raises)} to {sorted(head_raises)}",
                     ))
 
-    return findings, new_parametrize
+    return findings, parametrize_files
 
 
 def changed_signatures(repo: str | Path, policy: Policy, base_tree: dict, head_tree: dict) -> set[str]:

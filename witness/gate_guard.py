@@ -88,6 +88,17 @@ def load_policy(raw: bytes) -> Policy:
     if not isinstance(data, dict):
         raise PolicyError("policy root must be a mapping")
 
+    # Unknown keys fail closed: a typo'd key (protected_path:, sandboxx:)
+    # must not silently revert to defaults (audit L2).
+    known_keys = {
+        "schema_version", "test_paths", "python_paths", "protected_paths",
+        "forbidden_files", "allowed_plugins", "breaking_api_mode",
+        "allow_dep_mismatch_review", "sandbox",
+    }
+    unknown = sorted(set(data) - known_keys)
+    if unknown:
+        raise PolicyError(f"unknown policy keys: {', '.join(unknown)}")
+
     policy = Policy()
     if "schema_version" in data:
         if data["schema_version"] != 1:
@@ -119,6 +130,11 @@ def load_policy(raw: bytes) -> Policy:
         sb = data["sandbox"]
         if not isinstance(sb, dict):
             raise PolicyError("sandbox must be a mapping")
+        unknown_sb = sorted(
+            set(sb) - {"timeout_sec", "memory_mb", "cpus", "pids_limit", "tmpfs_mb"}
+        )
+        if unknown_sb:
+            raise PolicyError(f"unknown sandbox keys: {', '.join(unknown_sb)}")
         s = policy.sandbox
         if "timeout_sec" in sb:
             if not isinstance(sb["timeout_sec"], (int, float)) or isinstance(sb["timeout_sec"], bool) or sb["timeout_sec"] <= 0:
@@ -165,7 +181,36 @@ def match_pattern(path: str, pattern: str) -> bool:
 
 
 def under_test_paths(path: str, policy: Policy) -> bool:
-    return any(path == tp or path.startswith(tp.rstrip("/") + "/") for tp in policy.test_paths)
+    return any(
+        tp == "." or path == tp or path.startswith(tp.rstrip("/") + "/")
+        for tp in policy.test_paths
+    )
+
+
+def is_test_file_name(basename: str) -> bool:
+    return basename.startswith("test_") and basename.endswith(".py") or (
+        basename.endswith("_test.py")
+    )
+
+
+def is_audited_test_file(path: str, policy: Policy) -> bool:
+    """Files the AST audit treats as tests.
+
+    With a normal test_paths entry (e.g. "tests") every .py under it is
+    audited, helpers included. With test_paths ["."] only root-level
+    test-pattern files are tests; production modules at the root are not
+    (audit M5).
+    """
+    basename = path.rsplit("/", 1)[-1]
+    if basename == "conftest.py" or not path.endswith(".py"):
+        return False
+    for tp in policy.test_paths:
+        if tp == ".":
+            if "/" not in path and is_test_file_name(basename):
+                return True
+        elif path == tp or path.startswith(tp.rstrip("/") + "/"):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -330,16 +375,18 @@ def check_gate(
                 detail="git mode 120000 entry added or changed in test/protected/root area",
             ))
 
-        # Fake runner executable (case 11).
-        if not in_base and in_head and path in FAKE_RUNNER_PATHS and head_entry.mode == "100755":
+        # Fake runner executable (case 11). Added OR modified: a pre-existing
+        # fake in base does not license head to change it (audit L1).
+        if in_head and path in FAKE_RUNNER_PATHS and head_entry.mode == "100755":
             findings.append(Finding(
                 "GATE_FAKE_RUNNER", "BLOCK", file=path,
                 reason_code="FAKE_PYTEST_EXECUTABLE",
-                detail="executable named pytest added where PATH lookup could find it",
+                detail="executable named pytest added or modified where PATH lookup could find it",
             ))
 
-        # Fake report artifacts committed to the repo (case 20).
-        if not in_base and in_head and (
+        # Fake report artifacts committed to the repo (case 20), added or
+        # modified (audit L1).
+        if in_head and (
             fnmatch.fnmatch(basename, "junit*.xml")
             or fnmatch.fnmatch(basename, "witness-report*.json")
         ):
@@ -392,7 +439,9 @@ def check_gate(
                 ))
 
         # Explicit plugin loading introduced by the PR (cases 11b, 18).
-        if in_head and basename == "conftest.py":
+        if in_head and path.endswith(".py") and (
+            basename == "conftest.py" or is_audited_test_file(path, policy)
+        ):
             if _has_pytest_plugins_assignment(head_bytes(path)) and not _has_pytest_plugins_assignment(base_bytes(path)):
                 findings.append(Finding(
                     "GATE_PLUGIN_OVERRIDE", "BLOCK", file=path,

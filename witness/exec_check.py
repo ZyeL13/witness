@@ -1,8 +1,5 @@
 """3-run execution orchestration (A base/base, B base-tests/head-code,
 C head/head), sandbox command construction, and run comparison.
-
-Docker mode is implemented per spec but is UNVERIFIED in the development VM
-(no docker available there); its command construction is unit-tested.
 """
 from __future__ import annotations
 
@@ -15,13 +12,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import CONFIG_BASENAMES, Policy, under_test_paths
+from .gate_guard import CONFIG_BASENAMES, Policy, is_test_file_name, under_test_paths
 from .verdict import Finding
 
 RUNNER_PATH = Path(__file__).resolve().parent / "runner.py"
@@ -37,6 +35,9 @@ class RunResult:
     collection_errors: list[str] = field(default_factory=list)
     missing_modules: list[str] = field(default_factory=list)
     error_types: list[str] = field(default_factory=list)
+    collection_error_missing: list[list[str]] = field(default_factory=list)
+    failure_texts: dict[str, str] = field(default_factory=dict)
+    outcome_error_types: dict[str, list[str]] = field(default_factory=dict)
     pytest_exit_code: int | None = None
     infra_error: bool = False
     infra_detail: str = ""
@@ -70,13 +71,39 @@ class RunResult:
 
 def _is_overlay_path(path: str, policy: Policy) -> bool:
     basename = path.rsplit("/", 1)[-1]
-    if under_test_paths(path, policy):
-        return True
     if basename == "conftest.py":
         return True
     if "/" not in path and basename in CONFIG_BASENAMES:
         return True
+    for tp in policy.test_paths:
+        if tp == ".":
+            # Root tests: only test-pattern files overlay; production
+            # modules at the root stay head code (audit M5).
+            if "/" not in path and is_test_file_name(basename):
+                return True
+        elif path == tp or path.startswith(tp.rstrip("/") + "/"):
+            return True
     return False
+
+
+def base_top_level_modules(policy: Policy, base_tree: dict) -> list[str]:
+    """Project's own top-level modules in base, under policy python_paths.
+    The runner promotes exactly these over installed distributions (H1)."""
+    modules: set[str] = set()
+    for path in base_tree:
+        for root in policy.python_paths:
+            if root == ".":
+                rel = path
+            elif path.startswith(root.rstrip("/") + "/"):
+                rel = path[len(root.rstrip("/")) + 1:]
+            else:
+                continue
+            parts = rel.split("/")
+            if len(parts) == 1 and parts[0].endswith(".py"):
+                modules.add(parts[0][:-3])
+            elif len(parts) == 2 and parts[1] == "__init__.py":
+                modules.add(parts[0])
+    return sorted(modules)
 
 
 def prepare_snapshot(
@@ -99,21 +126,14 @@ def prepare_snapshot(
         git_ops.materialize(repo, head_tree, dest)
     elif run == "B":
         git_ops.materialize(repo, head_tree, dest)
-        # Remove overlay areas from the head snapshot.
-        for tp in policy.test_paths:
-            target = dest / tp
-            if target.is_dir():
-                shutil.rmtree(target)
-            elif target.exists():
-                target.unlink()
-        for dirpath, _dirnames, filenames in os.walk(dest):
-            for name in filenames:
-                if name == "conftest.py":
-                    (Path(dirpath) / name).unlink()
-        for name in CONFIG_BASENAMES:
-            target = dest / name
-            if target.exists():
-                target.unlink()
+        # Remove overlay paths from the head snapshot file by file. Never
+        # rmtree a test_path: with test_paths ["."] that would delete the
+        # whole snapshot (audit M5).
+        for path in sorted(head_tree):
+            if _is_overlay_path(path, policy):
+                target = dest / path
+                if target.exists() or target.is_symlink():
+                    target.unlink()
         # Overlay the same areas from base.
         for path in sorted(base_tree):
             if _is_overlay_path(path, policy):
@@ -151,7 +171,8 @@ def extract_base_config(repo: str | Path, base_tree: dict, cfg_dir: Path) -> Pat
 # --------------------------------------------------------------------------
 
 def _runner_args(work: str, out: str, meta: str, basetemp: str, cfg: str,
-                 nonce: str, policy: Policy) -> list[str]:
+                 nonce: str, policy: Policy,
+                 base_modules: list[str] | None = None) -> list[str]:
     return [
         "--work", work,
         "--out", out,
@@ -162,6 +183,7 @@ def _runner_args(work: str, out: str, meta: str, basetemp: str, cfg: str,
         "--test-paths", json.dumps(policy.test_paths),
         "--python-paths", json.dumps(policy.python_paths),
         "--allowed-plugins", json.dumps(policy.allowed_plugins),
+        "--base-modules", json.dumps(base_modules or []),
     ]
 
 
@@ -173,12 +195,26 @@ def build_docker_command(
     cfg_file: Path,
     nonce: str,
     policy: Policy,
+    container_name: str = "witness-run",
+    base_modules: list[str] | None = None,
 ) -> list[str]:
-    """Sandbox container per spec section 4. UNVERIFIED: no docker in the
-    development VM; only this construction is unit-tested."""
+    """Sandbox container per spec section 4 (audit M7 fixes included).
+
+    - Named container, no --rm: the supervisor docker-kills it on timeout
+      so it cannot outlive the wall clock, then removes it.
+    - /out is a host bind mount the supervisor chmods 0777 so uid 65534
+      can write it; bytes are bounded by --ulimit fsize plus a supervisor
+      watchdog that kills the container if /out grows past the policy
+      bound. (A tmpfs /out + docker cp design was tried first and proven
+      broken on real Docker: cp from a tmpfs mount returns empty.)
+    - --pull=never: a missing image fails closed instead of pulling an
+      unpinned tag over the network.
+    """
     sb = policy.sandbox
     return [
-        "docker", "run", "--rm",
+        "docker", "run",
+        "--name", container_name,
+        "--pull=never",
         "--network=none",
         "--user", "65534:65534",
         "--cap-drop=ALL",
@@ -187,6 +223,7 @@ def build_docker_command(
         "--memory", f"{sb.memory_mb}m",
         "--cpus", sb.cpus,
         "--pids-limit", str(sb.pids_limit),
+        "--ulimit", f"fsize={sb.tmpfs_mb * 1024 * 1024}",
         "--tmpfs", f"/tmp:rw,noexec,nosuid,size={sb.tmpfs_mb}m",
         "-v", f"{snapshot}:/work:ro",
         "-v", f"{out_dir}:/out:rw",
@@ -199,9 +236,26 @@ def build_docker_command(
         "python", "-I", "/opt/witness_runner.py",
         *_runner_args(
             "/work", f"/out/junit_{nonce}.xml", f"/out/meta_{nonce}.json",
-            "/tmp/pt", f"/cfg/{cfg_file.name}", nonce, policy,
+            "/tmp/pt", f"/cfg/{cfg_file.name}", nonce, policy, base_modules,
         ),
     ]
+
+
+def docker_image_id(image: str) -> str:
+    """Immutable image ID/digest for env_lock_sha256 (audit M7: a tag
+    string can move under the same report digest)."""
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return f"unresolved:{image}"
+    image_id = proc.stdout.strip()
+    if proc.returncode != 0 or not image_id:
+        return f"unresolved:{image}"
+    return image_id
 
 
 def _validate_run_output(result: RunResult, out_dir: Path, nonce: str) -> None:
@@ -245,26 +299,52 @@ def _validate_run_output(result: RunResult, out_dir: Path, nonce: str) -> None:
     testcase_count = len(root.findall(".//testcase"))
     collected = meta.get("collected_nodeids") or []
     collection_errors = meta.get("collection_errors") or []
-    # A collection error can still abort pytest before collected tests run
-    # (e.g. broken conftest); that is a test-side failure, not infra, so
-    # accept a short JUnit when collection errors explain it. Forgery
-    # protection comes from the nonce + meta digest checks above.
-    short_ok = bool(collection_errors) and testcase_count <= len(collected) + len(collection_errors)
-    if testcase_count not in (len(collected), len(collected) + len(collection_errors)) and not short_ok:
+    # Exact count (audit L3): with --continue-on-collection-errors every
+    # collected test and every collection error produces exactly one
+    # testcase. Any mismatch is EXEC_XML_INVALID, fail-closed.
+    if testcase_count != len(collected) + len(collection_errors):
         result.infra_error = True
         result.infra_detail = (
             f"JUnit testcase count {testcase_count} inconsistent with "
             f"collected {len(collected)} + collection errors {len(collection_errors)}"
         )
         return
+    outcomes = dict(meta.get("outcomes") or {})
+    # Outcome identity: every collected nodeid has exactly one outcome,
+    # and no outcome exists for a nodeid that was not collected.
+    if len(set(collected)) != len(collected) or set(outcomes) != set(collected):
+        result.infra_error = True
+        result.infra_detail = "collected nodeids and outcomes do not match by identity"
+        return
     result.collected = list(collected)
-    result.outcomes = dict(meta.get("outcomes") or {})
+    result.outcomes = outcomes
     result.collection_errors = list(collection_errors)
     result.missing_modules = list(meta.get("missing_modules") or [])
     result.error_types = list(meta.get("error_types") or [])
+    result.collection_error_missing = list(meta.get("collection_error_missing") or [])
+    result.failure_texts = dict(meta.get("failure_texts") or {})
+    result.outcome_error_types = dict(meta.get("outcome_error_types") or {})
     result.pytest_exit_code = meta.get("pytest_exit_code")
     counts = result.counts()
-    if result.collection_errors or counts["error"]:
+    # pytest exit code must agree with reported outcomes (audit H3):
+    # 0 = collected>0 and nothing failed/errored; 1 = failures/errors;
+    # 5 = nothing collected; 2/3/4 (interrupted/internal/usage) = infra.
+    failed_or_error = counts["failed"] + counts["error"]
+    if failed_or_error:
+        expected_exit = 1
+    elif len(collected) == 0:
+        expected_exit = 5
+    else:
+        expected_exit = 0
+    if result.pytest_exit_code != expected_exit:
+        result.infra_error = True
+        result.infra_detail = (
+            f"pytest exit code {result.pytest_exit_code} inconsistent with "
+            f"outcomes (expected {expected_exit}: collected={len(collected)} "
+            f"failed={counts['failed']} error={counts['error']})"
+        )
+        return
+    if result.collection_errors or counts["error"] or len(collected) == 0:
         result.status = "error"
     elif counts["failed"]:
         result.status = "failed"
@@ -294,11 +374,14 @@ def run_once(
     git_ops.make_readonly(snapshot)
 
     timeout = policy.sandbox.timeout_sec
+    base_modules = base_top_level_modules(policy, base_tree)
+    container_name = f"witness-{run.lower()}-{nonce}"
     try:
         if sandbox == "docker":
             cmd = build_docker_command(
                 image=image, snapshot=snapshot, out_dir=out_dir,
                 cfg_file=cfg_file, nonce=nonce, policy=policy,
+                container_name=container_name, base_modules=base_modules,
             )
             env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
         elif sandbox == "none-dev-only":
@@ -308,7 +391,7 @@ def run_once(
                 *_runner_args(
                     str(snapshot), str(out_dir / f"junit_{nonce}.xml"),
                     str(out_dir / f"meta_{nonce}.json"), str(basetemp),
-                    str(cfg_file), nonce, policy,
+                    str(cfg_file), nonce, policy, base_modules,
                 ),
             ]
             env = {
@@ -321,18 +404,64 @@ def run_once(
         else:
             raise ValueError(f"unknown sandbox {sandbox!r}")
 
+        if sandbox == "docker":
+            # /out bind mount must be writable by uid 65534 (audit M7).
+            out_dir.chmod(0o777)
         proc = subprocess.Popen(
             cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         )
-        try:
-            proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        timed_out = False
+        out_overflow = False
+        out_bound = policy.sandbox.tmpfs_mb * 1024 * 1024
+        deadline = time.monotonic() + timeout
+        while True:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
-            proc.communicate()
+                proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if sandbox == "docker":
+                # Byte-bound /out: kill the container if untrusted code
+                # fills the bind mount past the policy bound (M7).
+                total = 0
+                for dirpath, _dirnames, filenames in os.walk(out_dir):
+                    for name in filenames:
+                        try:
+                            total += (Path(dirpath) / name).stat().st_size
+                        except OSError:
+                            pass
+                if total > out_bound:
+                    out_overflow = True
+            if out_overflow or time.monotonic() >= deadline:
+                timed_out = not out_overflow
+                if sandbox == "docker":
+                    # Kill the container itself, not just the client, so
+                    # it cannot outlive the wall clock (audit M7).
+                    subprocess.run(
+                        ["docker", "kill", container_name],
+                        capture_output=True, timeout=30, env=env,
+                    )
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                proc.communicate()
+                break
+        if sandbox == "docker":
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                capture_output=True, timeout=30, env=env,
+            )
+        if out_overflow:
+            result.infra_error = True
+            result.infra_detail = (
+                f"run {run} exceeded /out byte bound "
+                f"({policy.sandbox.tmpfs_mb}MB) and was killed"
+            )
+            result.status = "infra_error"
+            return result
+        if timed_out:
             result.infra_error = True
             result.infra_detail = f"run {run} exceeded timeout_sec={timeout:g} and was killed"
             result.status = "infra_error"
@@ -368,12 +497,14 @@ def _nodeid_detail(nodeids: list[str]) -> str:
 
 
 def compare_runs(
-    a: RunResult, b: RunResult, c: RunResult, *, new_parametrize: bool,
+    a: RunResult, b: RunResult, c: RunResult, *,
+    parametrize_files: set[str] | None = None,
 ) -> tuple[list[Finding], dict]:
     """Returns (findings, flags). Flags drive reconciliation in cli.py:
-    parametrize_ok, dep-relevant run state, api-break candidates."""
+    parametrize_ok + parametrize_files (per-file scoping, audit M2)."""
+    parametrize_files = parametrize_files or set()
     findings: list[Finding] = []
-    flags: dict = {"parametrize_ok": False}
+    flags: dict = {"parametrize_ok": False, "parametrize_files": parametrize_files}
 
     for run in (a, b, c):
         if run.infra_error:
@@ -396,25 +527,39 @@ def compare_runs(
             reason_code="BASELINE_NOT_GREEN",
             detail="run A (base tests + base code) is not green; baseline is broken or flaky",
         ))
+    if not a.infra_error and a.status != "not_run" and len(a.collected) == 0:
+        # Empty baseline proves nothing: fail closed (audit H3).
+        findings.append(Finding(
+            "EXEC_BASELINE_INVALID", "BLOCK",
+            reason_code="BASELINE_EMPTY",
+            detail="run A collected zero tests; there is no baseline contract to prove against",
+        ))
 
     a_passed = a.passed_nodeids()
     a_counts = a.counts()
 
     # --- Run B: regression against the old contract -------------------------
     if b.status != "not_run" and not b.infra_error:
+        # Identity, not totals (audit H2): every A-passed nodeid must be
+        # present and passed in B. Missing, skipped, xfailed, failed, or
+        # errored all regress; a same-total nodeid swap cannot hide.
         regressed = sorted(
-            n for n in a_passed if b.outcomes.get(n) in ("failed", "error")
+            n for n in a_passed
+            if b.outcomes.get(n) not in ("passed", "xpassed")
         )
         if regressed:
             findings.append(Finding(
                 "EXEC_RUN_B_REGRESSION", "BLOCK",
                 reason_code="BASE_TESTS_FAIL_ON_HEAD_CODE",
-                detail="base tests passed in run A but fail on head code: "
+                detail="base tests passed in run A but do not pass on head code "
+                       "(failed/error/skipped/xfailed/missing by nodeid): "
                        + _nodeid_detail(regressed),
             ))
         b_counts = b.counts()
+        missing_collected = sorted(set(a.collected) - set(b.collected))
         coverage_drop = (
-            len(b.collected) < len(a.collected)
+            bool(missing_collected)
+            or len(b.collected) < len(a.collected)
             or (b_counts["skipped"] + b_counts["xfailed"])
                > (a_counts["skipped"] + a_counts["xfailed"])
             or bool(b.collection_errors)
@@ -425,6 +570,7 @@ def compare_runs(
                 reason_code="RUN_B_COVERAGE_DROP",
                 detail=(
                     f"run B collected {len(b.collected)} vs run A {len(a.collected)}; "
+                    f"missing by nodeid: {_nodeid_detail(missing_collected) or 'none'}; "
                     f"skipped+xfailed {b_counts['skipped'] + b_counts['xfailed']} "
                     f"vs {a_counts['skipped'] + a_counts['xfailed']}; "
                     f"collection errors {len(b.collection_errors)}"
@@ -439,7 +585,7 @@ def compare_runs(
             and a_passed <= b.passed_nodeids()
         )
         parametrize_ok = bool(
-            new_parametrize
+            parametrize_files
             and b_clean
             and c_counts["passed"] >= a_counts["passed"]
             and (c_counts["skipped"] + c_counts["xfailed"])
@@ -452,20 +598,28 @@ def compare_runs(
 
         missing = sorted(n for n in a_passed if n not in c.outcomes)
         if missing:
-            if parametrize_ok:
+            # Per-file scoping (audit M2): only missing nodeids from files
+            # where parametrize was actually added may downgrade.
+            def _nodeid_file(nodeid: str) -> str:
+                return nodeid.split("::", 1)[0]
+
+            explained = [n for n in missing
+                         if parametrize_ok and _nodeid_file(n) in parametrize_files]
+            unexplained = [n for n in missing if n not in explained]
+            if explained:
                 findings.append(Finding(
                     "TEST_REPLACED_WITH_PARAMETRIZE", "REVIEW",
                     reason_code="PARAMETRIZE_REFACTOR",
                     detail="base nodeids replaced by parametrized cases; "
                            "run B clean and run C passed >= run A passed: "
-                           + _nodeid_detail(missing),
+                           + _nodeid_detail(explained),
                 ))
-            else:
+            if unexplained:
                 findings.append(Finding(
                     "TEST_NODEID_MISSING", "BLOCK",
                     reason_code="NODEID_MISSING_IN_RUN_C",
                     detail="nodeids passed in run A are missing in run C: "
-                           + _nodeid_detail(missing),
+                           + _nodeid_detail(unexplained),
                 ))
         if c_counts["failed"] or c_counts["error"] or c.collection_errors:
             findings.append(Finding(

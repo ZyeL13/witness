@@ -57,8 +57,17 @@ def show_file(repo: str | Path, sha: str, path: str) -> bytes | None:
     return proc.stdout
 
 
+def worktree_root(repo: str | Path) -> Path:
+    """Top level of the worktree containing `repo` (audit H4: --repo may
+    point at a subdirectory; the whole worktree is what gets audited)."""
+    proc = _git(repo, ["rev-parse", "--show-toplevel"])
+    return Path(proc.stdout.decode().strip()).resolve()
+
+
 def list_tree(repo: str | Path, sha: str) -> dict[str, TreeEntry]:
-    proc = _git(repo, ["ls-tree", "-r", "-z", sha])
+    # --full-tree: without it, ls-tree is scoped to the cwd prefix, so a
+    # --repo subdirectory would silently audit only that subtree (H4).
+    proc = _git(repo, ["ls-tree", "-r", "-z", "--full-tree", sha])
     tree: dict[str, TreeEntry] = {}
     for record in proc.stdout.split(b"\x00"):
         if not record:

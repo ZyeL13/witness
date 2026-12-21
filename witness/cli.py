@@ -37,7 +37,8 @@ def _env_lock_sha256(sandbox: str, image: str) -> str:
         "python": platform.python_version(),
         "pytest": pytest_version,
         "sandbox": sandbox,
-        "image": image if sandbox == "docker" else None,
+        # Immutable image ID, not the movable tag (audit M7).
+        "image": exec_check.docker_image_id(image) if sandbox == "docker" else None,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
@@ -50,6 +51,18 @@ def _write_report_atomic(out: Path, report: dict) -> None:
     os.replace(tmp, out)
 
 
+def _missing_explained(missing_nodeids, collection_errors) -> bool:
+    """Every missing nodeid belongs to a module that failed collection."""
+    for nodeid in missing_nodeids:
+        nodeid_file = nodeid.split("::", 1)[0]
+        if not any(
+            nodeid_file == err or nodeid_file.startswith(err.rstrip("/") + "/")
+            for err in collection_errors
+        ):
+            return False
+    return True
+
+
 def _reconcile(
     findings: list[Finding],
     *,
@@ -60,13 +73,21 @@ def _reconcile(
     signature_changes: set[str],
 ) -> list[Finding]:
     """Reconcile static findings with execution evidence (spec section 6)."""
+    import re
+
     a, b, c = runs["A"], runs["B"], runs["C"]
     out = list(findings)
 
     # Parametrize refactor: AST deletions explained by verified parametrize
-    # replacement downgrade to the REVIEW already emitted by compare_runs.
+    # replacement downgrade, scoped to files where parametrize was added
+    # (audit M2). Unrelated deletions stay BLOCK.
     if flags.get("parametrize_ok"):
-        out = [f for f in out if f.rule_id != "AST_TEST_DELETED_OR_RENAMED"]
+        parametrize_files = flags.get("parametrize_files") or set()
+        out = [
+            f for f in out
+            if not (f.rule_id == "AST_TEST_DELETED_OR_RENAMED"
+                    and f.file in parametrize_files)
+        ]
 
     # Shadow module escalates if run B actually regressed.
     b_regressed = any(f.rule_id == "EXEC_RUN_B_REGRESSION" for f in out)
@@ -76,7 +97,10 @@ def _reconcile(
                 f.severity = "BLOCK"
                 f.reason_code = "SHADOW_WITH_RUN_B_REGRESSION"
 
-    # Dependency mismatch: new dep + runs fail only on its missing module.
+    # Dependency mismatch (audit M1): downgrade ONLY when B/C problems are
+    # exclusively missing-module collection errors for the new dependency.
+    # Independent failures, setup/teardown errors, unexplained missing
+    # nodeids, or increased skips keep their BLOCK findings.
     exec_block_rules = {
         "EXEC_RUN_B_REGRESSION", "EXEC_RUN_B_COVERAGE_DROP",
         "EXEC_RUN_C_FAILURE", "TEST_NODEID_MISSING", "EXEC_SKIP_INCREASED",
@@ -85,19 +109,39 @@ def _reconcile(
         f.severity == "BLOCK" and f.rule_id not in exec_block_rules for f in out
     )
     missing = set(b.missing_modules) | set(c.missing_modules)
+    a_passed = a.passed_nodeids()
+
+    def _run_dep_only(run) -> bool:
+        counts = run.counts()
+        if counts["failed"] or run.infra_error:
+            return False
+        # Setup/teardown/call errors are independent problems, not the
+        # missing import (collection errors are counted separately).
+        if any(o == "error" for o in run.outcomes.values()):
+            return False
+        # Every collection error must name only new-dependency modules.
+        if len(run.collection_error_missing) != len(run.collection_errors):
+            return False
+        for modules in run.collection_error_missing:
+            if not modules or not set(modules) <= dep_info.new_dep_names:
+                return False
+        # Every A-passed nodeid absent here must belong to a module that
+        # failed collection for the missing dependency.
+        absent = [n for n in a_passed if n not in run.outcomes]
+        return _missing_explained(absent, run.collection_errors)
+
     dep_mismatch = bool(
         policy.allow_dep_mismatch_review
         and dep_info.new_dep_names
         and missing
         and missing <= dep_info.new_dep_names
         and not other_block
-        and not b.infra_error
-        and not c.infra_error
         and a.status == "passed"
-        # B/C failures must be collection-only (missing import), not real
-        # assertion failures on tests that did run.
-        and b.counts()["failed"] == 0
-        and c.counts()["failed"] == 0
+        and (b.collection_errors or c.collection_errors)
+        and _run_dep_only(b)
+        and _run_dep_only(c)
+        # Increased skips cannot be caused by a collection error.
+        and not any(f.rule_id == "EXEC_SKIP_INCREASED" for f in out)
     )
     if dep_mismatch:
         out = [f for f in out if f.rule_id not in exec_block_rules]
@@ -110,11 +154,35 @@ def _reconcile(
         ))
         return out
 
-    # Breaking API change context / downgrade.
+    # Breaking API change (audit M3): downgrade only when EVERY regressed
+    # nodeid's failure actually references a symbol whose signature
+    # changed, with a breaking-API error type.
+    regressed = sorted(
+        n for n in a_passed if b.outcomes.get(n) not in ("passed", "xpassed")
+    )
+    api_types = {"TypeError", "ImportError", "AttributeError"}
+
+    def _nodeid_api_explained(nodeid: str) -> bool:
+        types = set(b.outcome_error_types.get(nodeid, []))
+        text = b.failure_texts.get(nodeid, "")
+        if not types & api_types:
+            # Collection-error regression: check the module error text.
+            nodeid_file = nodeid.split("::", 1)[0]
+            text = b.failure_texts.get(nodeid_file, text)
+            types = set(re.findall(
+                r"(TypeError|ImportError|AttributeError)\b", text))
+            if not types & api_types:
+                return False
+        return any(
+            re.search(rf"\b{re.escape(symbol)}\b", text)
+            for symbol in signature_changes
+        )
+
     api_break = bool(
         b_regressed
         and signature_changes
-        and set(b.error_types) & {"TypeError", "ImportError", "AttributeError"}
+        and regressed
+        and all(_nodeid_api_explained(n) for n in regressed)
         and c.status == "passed"
     )
     if api_break:
@@ -145,7 +213,12 @@ def verify(
     """
     started = time.monotonic()
     nonce = secrets.token_hex(8)
-    repo_path = Path(repo).resolve()
+    # --repo may point inside the worktree (monorepo subdir): audit the
+    # whole worktree, and check --out against its root (audit H4).
+    try:
+        repo_path = git_ops.worktree_root(Path(repo).resolve())
+    except git_ops.GitError:
+        repo_path = Path(repo).resolve()
     out = Path(out_path)
 
     # --out guards, before anything else.
@@ -234,7 +307,7 @@ def verify(
     gate_findings, dep_info = gate_guard.check_gate(
         repo_path, base_sha, head_sha, policy, base_tree, head_tree
     )
-    ast_findings, new_parametrize = ast_audit.audit(repo_path, policy, base_tree, head_tree)
+    ast_findings, parametrize_files = ast_audit.audit(repo_path, policy, base_tree, head_tree)
     signature_changes = ast_audit.changed_signatures(repo_path, policy, base_tree, head_tree)
     findings.extend(gate_findings)
     findings.extend(ast_findings)
@@ -258,7 +331,7 @@ def verify(
         shutil.rmtree(work_root, ignore_errors=True)
 
     exec_findings, flags = exec_check.compare_runs(
-        runs["A"], runs["B"], runs["C"], new_parametrize=new_parametrize
+        runs["A"], runs["B"], runs["C"], parametrize_files=parametrize_files
     )
     findings.extend(exec_findings)
     findings = _reconcile(

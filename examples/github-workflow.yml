@@ -57,7 +57,8 @@ jobs:
             --image ghcr.io/example/witness-runner:latest
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
         # Exit 0 PASS / 1 BLOCK / 2 REVIEW. The report is uploaded either
-        # way; the orchestrator decides how REVIEW is handled.
+        # way. REVIEW is NOT green: it stops the check pending human
+        # review (spec section 1), it never merges on its own.
 
       - name: Upload report
         if: always()
@@ -66,10 +67,14 @@ jobs:
           name: witness-report
           path: ${{ runner.temp }}/witness-report.json
 
-      - name: Fail the check on BLOCK
-        if: steps.witness.outputs.exit_code == '1'
+      - name: Fail the check on BLOCK or REVIEW
+        if: steps.witness.outputs.exit_code != '0'
         run: |
-          echo "WITNESS verdict: BLOCK (see witness-report artifact)"
+          if [ "${{ steps.witness.outputs.exit_code }}" = "2" ]; then
+            echo "WITNESS verdict: REVIEW - human review required before merge (see witness-report artifact)"
+          else
+            echo "WITNESS verdict: BLOCK (see witness-report artifact)"
+          fi
           exit 1
 
   # Orchestrator: trusted, default-branch code only. Reads the report

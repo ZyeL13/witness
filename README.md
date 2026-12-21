@@ -46,9 +46,14 @@ witness verify --repo . --base <base_sha_or_ref> --head <head_sha_or_ref> \
 - `--sandbox docker` (default): disposable container per run —
   `--network=none`, non-root user, `--cap-drop=ALL`,
   `--security-opt=no-new-privileges`, read-only rootfs and `/work`,
-  tmpfs `/tmp`, per-run writable `/out`, memory/CPU/PID limits, hard
-  wall-clock timeout. The image must contain Python + pytest (the "locked
-  environment"); WITNESS never installs packages from PR code.
+  tmpfs `/tmp`, `/out` bind mount chmodded writable for the sandbox uid
+  and byte-bounded by `ulimit fsize` plus a supervisor watchdog (the
+  named container is killed on timeout/overflow, then removed),
+  memory/CPU/PID limits,
+  hard wall-clock timeout, `--pull=never`. The image must already exist
+  and contain Python + pytest (the "locked environment"); WITNESS never
+  installs packages from PR code. `env_lock_sha256` records the image
+  ID, not the tag.
 - `--sandbox none-dev-only`: runs the same pipeline as a local subprocess
   with a minimal environment and a hard timeout. **No isolation.** Local
   developer use only, never for untrusted PRs in CI. Prints an explicit
@@ -83,10 +88,24 @@ Notable semantics:
   downgrades to `DEP_ENV_MISMATCH` (REVIEW): rebuild the base image and
   re-run. WITNESS never auto-installs from the network.
 - A verified parametrize refactor (Run B clean, Run C passed >= Run A
-  passed, no new skipped/xfailed) is REVIEW, not BLOCK.
+  passed, no new skipped/xfailed) is REVIEW, not BLOCK. The downgrade is
+  scoped per file: only deletions in files where parametrize was added
+  are excused.
 - `breaking_api_mode: "review"` downgrades a suspected breaking-API Run B
-  regression to REVIEW; in `block` mode it stays BLOCK with
-  `reason_code: API_BREAK_SUSPECTED`.
+  regression to REVIEW only when every regressed nodeid's failure
+  references a symbol whose signature changed; in `block` mode it stays
+  BLOCK with `reason_code: API_BREAK_SUSPECTED`.
+- Unknown policy keys (including inside `sandbox:`) fail closed instead
+  of silently reverting to defaults. An empty baseline (Run A collects
+  zero tests) is BLOCK, never PASS. Run B is compared by nodeid
+  identity: every base-passed nodeid must be present and passed there.
+- Head-added modules shadowing stdlib or installed modules (including
+  the pytest ecosystem: `pytest`, `pluggy`, `_pytest`, ...) are flagged
+  `AST_SHADOW_MODULE`. The runner imports pytest before any repo path is
+  visible and puts policy `python_paths` after site-packages, so such a
+  shadow never executes inside the trusted runner; only the project's
+  own base-existing top-level modules are promoted over installed
+  distributions of the same name.
 
 ## GitHub Actions
 
@@ -111,12 +130,17 @@ Honest limits of v0.1 — read before trusting a PASS:
   correctness or absolute security.
 - **Test-aware production code** (behaving differently under test) is not
   detectable deterministically and is out of scope.
-- **Docker sandbox is implemented but UNVERIFIED** in the development
-  environment (no Docker available there). Its command construction is
-  unit-tested; network/write/fork-bomb/env-leak rejection still needs a
-  real Docker host run before the v0.1.0 release gate closes. The
-  fork-bomb case (spec case 17) is only meaningful under the Docker
-  `pids_limit`; the test suite covers the infinite-loop/timeout variant.
+- **Docker sandbox verified 2026-12-21** on a real Docker host
+  (Docker 29.1.3): clean PASS, sabotage BLOCK, network isolation,
+  read-only `/work`, host-env canary absence, infinite-loop timeout
+  kill with no container left behind, fork bomb under `pids_limit`,
+  and the installed-module shadow forge all behaved as specified.
+  Evidence: `real-repo-tests/DOCKER-VERIFICATION.md`, reproducible via
+  `real-repo-tests/docker_verify.py`. Caveat: that host could not reach
+  Docker Hub, so the runner image was built from a Python 3.12 image
+  already present plus pinned pytest/PyYAML instead of
+  `python:3.12-slim` (`docker/Dockerfile`); the clean-room base rebuild
+  is untested there.
 - **False positives:** any change to a protected path blocks, including
   legitimate `conftest.py` fixture additions and CI workflow edits — those
   need a maintainer to land them via the base branch first. Legitimate new
@@ -138,10 +162,13 @@ Honest limits of v0.1 — read before trusting a PASS:
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e . pytest
-.venv/bin/python -m pytest tests/test_adversarial.py
+.venv/bin/python -m pytest tests/
 ```
 
 The suite generates fixture git repos programmatically (base + head
 commits) covering the 20 adversarial cases from the spec, path traversal,
 TOCTOU ref moves, clean refactor, dependency mismatch, breaking-API modes,
-reproducibility, and CLI exit codes.
+reproducibility, CLI exit codes, and regression tests for every finding
+of the independent audit of the first commit (installed-module shadow
+forge, Run B nodeid swap, empty baseline, `--repo` subdirectory,
+downgrade scoping, AST gaps, root `test_paths`, docker construction).
