@@ -160,6 +160,17 @@ and pull request:
   `pull_request` workflow (defined by the head) can never guarantee. The first PR that
   introduces `.witness.yml` cannot pass its own gate (policy must
   exist in base) — that is the fail-closed design working as intended.
+  Note: since 2026-12-02 GitHub blocks `pull_request_target` in
+  public repositories by default (`startup_failure` before any job);
+  a repository Actions policy must explicitly allow the event for this
+  workflow file only (Settings → Actions → Policies, or
+  `POST /repos/{owner}/{repo}/actions/policies` with
+  `conditions.workflow_path.include` set to this file and
+  `restrict_action_events` allowing only `pull_request_target`).
+  Proven 2026-12-21 with two real proof PRs (closed unmerged, branches
+  deleted): PR #1 neutered `witness/cli.py` and weakened a test — the
+  self-gate failed (run 50814889821); PR #2 was a harmless change —
+  the self-gate passed (run 50814900004).
 
 ## Known limitations, false positives, false negatives
 
