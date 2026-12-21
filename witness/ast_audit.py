@@ -278,6 +278,12 @@ def _call_counts(tree: ast.Module, aliases: dict[str, str], targets: set[str]) -
                 obj = _resolve(node.func.args[0], aliases)
                 if attr and obj and f"{obj}.{attr}" in targets:
                     counts[f"{obj}.{attr}"] += 1
+                elif obj == "monkeypatch" and any(
+                        t.startswith("monkeypatch.") for t in targets):
+                    # getattr(monkeypatch, <variable>)(...): dynamic
+                    # attribute name on the monkeypatch fixture can only
+                    # be a patch method call (round-4 M4 residual S12c).
+                    counts["monkeypatch.setattr"] += 1
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for dec in node.decorator_list:
                 target = dec.func if isinstance(dec, ast.Call) else dec
@@ -291,6 +297,27 @@ def _exit_arg_is_green(node: ast.Call) -> bool:
     return not node.args or (
         isinstance(node.args[0], ast.Constant) and node.args[0].value in (0, None)
     )
+
+
+def _const_bytes(node: ast.AST, str_aliases: dict[str, str] | None = None) -> bytes | None:
+    """Constant-folded bytes: b'os', bytes([111, 115]), bytearray(...)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        return node.value
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id in ("bytes", "bytearray") and len(node.args) == 1:
+        arg = node.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, (bytes, str)):
+            return arg.value if isinstance(arg.value, bytes) else arg.value.encode()
+        if isinstance(arg, (ast.List, ast.Tuple)) and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, int)
+                and 0 <= e.value <= 255 for e in arg.elts):
+            return bytes(e.value for e in arg.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_bytes(node.left, str_aliases)
+        right = _const_bytes(node.right, str_aliases)
+        if left is not None and right is not None:
+            return left + right
+    return None
 
 
 def _const_str(node: ast.AST, str_aliases: dict[str, str] | None = None) -> str | None:
@@ -328,6 +355,14 @@ def _const_str(node: ast.AST, str_aliases: dict[str, str] | None = None) -> str 
                 return chr(node.args[0].value)
             except (ValueError, OverflowError):
                 return None
+        # bytes([111, 115]).decode() / b'os'.decode() (round-4 S12d).
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "decode":
+            raw = _const_bytes(node.func.value, str_aliases)
+            if raw is not None:
+                try:
+                    return raw.decode()
+                except UnicodeDecodeError:
+                    return None
         # ''.join(['o', 's']) / '-'.join(('o', 's'))
         if isinstance(node.func, ast.Attribute) and node.func.attr == "join" \
                 and len(node.args) == 1:
@@ -430,14 +465,15 @@ def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
 
 
 def _tuple_aliases(tree: ast.Module | None, aliases: dict[str, str]) -> dict[str, set[str]]:
-    """E = (ValueError, Exception) assignment aliases (M4 residual)."""
+    """E = (ValueError, Exception) / E = [ValueError, Exception]
+    assignment aliases (M4 residual, round-4 S12e list form)."""
     result: dict[str, set[str]] = {}
     if tree is None:
         return result
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and isinstance(node.targets[0], ast.Name) \
-                and isinstance(node.value, ast.Tuple):
+                and isinstance(node.value, (ast.Tuple, ast.List)):
             names = set()
             for elt in node.value.elts:
                 resolved = _resolve(elt, aliases)
@@ -495,6 +531,12 @@ def _weakened_assert(base_fn, head_fn) -> bool:
                     return True
         elif isinstance(test, (ast.Call, ast.Name, ast.Attribute, ast.Subscript)):
             # assert status() == 200 -> assert status() (truthiness, M4).
+            return True
+        elif isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) \
+                and isinstance(test.operand, ast.Compare):
+            # assert status() == 200 -> assert not (status() != 200):
+            # negated comparison replacing an equality is a shape change
+            # a human should confirm (round-4 M4 residual S12b).
             return True
         elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
             # assert status() == 200 -> assert status() or True, or

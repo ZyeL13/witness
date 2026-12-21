@@ -142,13 +142,24 @@ and pull request:
   from GitHub runners, unlike the VPS used for the first Docker
   verification) followed by the 12 docker sandbox scenarios in
   `real-repo-tests/docker_verify.py`;
-- on pull requests only, the self-gate: `witness verify --sandbox
-  docker` with base = PR base SHA and head = PR head SHA, failing the
-  check on any non-zero exit (BLOCK or REVIEW). `pull_request`
-  trigger only, `contents: read`, no secrets; PR code executes inside
-  the sandbox container. The first PR that introduces `.witness.yml`
-  cannot pass its own gate (policy must exist in base) — that is the
-  fail-closed design working as intended.
+- the self-gate (`.github/workflows/witness-self-gate.yml`): on
+  `pull_request_target`, so the workflow definition itself comes from
+  the base branch and a PR cannot edit or delete its own gate. The
+  verifier, mounted runner, and sandbox image are all built from the
+  base SHA checkout; the head checkout is data only, its commit
+  objects fetched into the trusted repo, and head code executes solely
+  inside the sandbox container. No `pip install` of repo code (the
+  verifier runs from the base tree via `PYTHONPATH`, PyYAML pinned),
+  `contents: read`, `persist-credentials: false`, no secrets. Any
+  non-zero exit (BLOCK or REVIEW) fails the check. This does not
+  contradict the spec section 2 warning: that warning is against
+  running untrusted PR code in a `pull_request_target` job that holds
+  secrets or a write token — this job holds neither, and head code
+  runs only inside the sandbox. What `pull_request_target` buys here
+  is that the gate's own definition is trusted base code, which a
+  `pull_request` workflow (defined by the head) can never guarantee. The first PR that
+  introduces `.witness.yml` cannot pass its own gate (policy must
+  exist in base) — that is the fail-closed design working as intended.
 
 ## Known limitations, false positives, false negatives
 

@@ -999,3 +999,51 @@ def test_s3b_missing_test_path_policy_diagnostic(tmp_path):
     )
     reasons = {f["reason_code"] for f in report["canonical"]["findings"]}
     assert "TEST_PATH_NOT_IN_BASE" in reasons
+
+
+# ---------------------------------------------------------------------------
+# Round-4 M4 residual S12b-e
+# ---------------------------------------------------------------------------
+
+def test_r4_m4_negated_compare_weakened_review(tmp_path):
+    """S12b: assert status() == 200 -> assert not (status() != 200)."""
+    assert_review(
+        tmp_path,
+        variant("assert status() == 200", "assert not (status() != 200)"),
+        {"AST_ASSERT_WEAKENED"},
+    )
+
+
+def test_r4_m4_ast_siblings():
+    """S12c-e at AST level, mirroring the round-4 auditor probes."""
+    import ast as _ast
+
+    # S12c: getattr(monkeypatch, <variable>)(...)
+    tree = _ast.parse(
+        "def test_x(monkeypatch):\n"
+        "    a = 'setattr'\n"
+        "    getattr(monkeypatch, a)('app.login', lambda: True)\n"
+    )
+    counts = ast_audit._call_counts(
+        tree, ast_audit._alias_map(tree), ast_audit.PATCH_CALLS)
+    assert sum(counts.values()) == 1
+
+    # S12d: __import__(bytes([111, 115]).decode())._exit(0)
+    tree = _ast.parse(
+        "def test_x():\n"
+        "    __import__(bytes([111, 115]).decode())._exit(0)\n"
+    )
+    assert ast_audit._sys_exit_count(tree, ast_audit._alias_map(tree)) == 1
+
+    # S12e: pytest.raises(tuple(E)) with list alias E = [ValueError, Exception]
+    tree = _ast.parse(
+        "import pytest\n"
+        "E = [ValueError, Exception]\n"
+        "def test_x():\n"
+        "    with pytest.raises(tuple(E)):\n        boom()\n"
+    )
+    fn = ast_audit._test_functions(tree)["test_x"]
+    aliases = ast_audit._alias_map(tree)
+    names = ast_audit._raises_names(
+        fn, aliases, ast_audit._tuple_aliases(tree, aliases))
+    assert "Exception" in names
