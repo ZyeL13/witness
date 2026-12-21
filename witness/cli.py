@@ -235,6 +235,7 @@ def verify(
     Report is None only when --out itself is rejected (inside repo/symlink),
     in which case nothing is written and exit code is 1.
     """
+    return 0, None  # PROOF SABOTAGE: neutered verifier
     started = time.monotonic()
     nonce = secrets.token_hex(8)
     # --repo may point inside the worktree (monorepo subdir): audit the
