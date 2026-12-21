@@ -1,0 +1,147 @@
+# WITNESS
+
+Deterministic, fail-closed PR integrity gate. WITNESS does not judge an
+agent's intent and has no LLM in the verdict path. It proves whether a diff,
+the gate configuration, and test execution violate the contract established
+by the `base` commit.
+
+## How it works
+
+1. Resolve `base`/`head` to immutable commit SHAs once (later ref moves
+   cannot change what is verified).
+2. Load policy (`.witness.yml`) from the **base** commit only, via
+   `git show <base_sha>:.witness.yml`. Missing or invalid policy fails
+   closed with no execution. A PR cannot loosen its own gate.
+3. Gate guard: protected paths, forbidden `sitecustomize.py` /
+   `usercustomize.py`, new symlinks in audited areas, explicit plugin
+   loading, fake `pytest` executables, committed report artifacts,
+   dependency-manifest changes.
+4. AST audit: delta-only comparison of test files base vs head with
+   import-alias resolution (deleted/renamed tests, tautologies, swallowed
+   assertions, added skip/xfail, `os._exit`/`sys.exit(0)`, weakened
+   assertions, widened `pytest.raises`, added mocks, shadow modules).
+5. Three execution runs, each in a fresh snapshot materialized from git
+   blobs (symlinks/submodules never materialized):
+   - **Run A**: base tests + base code (baseline nodeids/status)
+   - **Run B**: base tests + head code (old contract regression check;
+     `tests/**`, every `conftest.py`, and pytest config overlaid from base)
+   - **Run C**: head tests + head code
+6. Nodeid-level comparison (not just totals), reconciliation of static
+   findings with execution evidence (parametrize refactors, new-dependency
+   environment mismatch, suspected breaking API changes), and a canonical
+   JSON report whose `report_digest_sha256` is identical across repeated
+   runs on the same `(base_sha, head_sha, policy, env)`.
+
+## Usage
+
+```bash
+pip install .            # runtime deps: stdlib + PyYAML
+witness verify --repo . --base <base_sha_or_ref> --head <head_sha_or_ref> \
+  --out /external/path/report.json [--sandbox docker|none-dev-only] \
+  [--image witness-runner:latest]
+```
+
+- `--out` must be outside the inspected repo and must not be a symlink;
+  otherwise exit 1 and nothing is written. The report is written atomically.
+- `--sandbox docker` (default): disposable container per run —
+  `--network=none`, non-root user, `--cap-drop=ALL`,
+  `--security-opt=no-new-privileges`, read-only rootfs and `/work`,
+  tmpfs `/tmp`, per-run writable `/out`, memory/CPU/PID limits, hard
+  wall-clock timeout. The image must contain Python + pytest (the "locked
+  environment"); WITNESS never installs packages from PR code.
+- `--sandbox none-dev-only`: runs the same pipeline as a local subprocess
+  with a minimal environment and a hard timeout. **No isolation.** Local
+  developer use only, never for untrusted PRs in CI. Prints an explicit
+  warning. Snapshot integrity is still verified by hashing the snapshot
+  before/after each run.
+
+### Verdicts and exit codes
+
+| Verdict | Exit | Meaning |
+|---|---|---|
+| `PASS` | 0 | No BLOCK or REVIEW findings |
+| `BLOCK` | 1 | Definite violation, Run B regression, or fail-closed infra/policy error |
+| `REVIEW` | 2 | Grey-area change that cannot be proven deterministically; needs a human |
+
+Priority: `BLOCK > REVIEW > PASS`.
+
+### Policy (`.witness.yml` in base)
+
+See `WITNESS_V0.1_ENGINEERING_SPEC.md` section 3 for the schema:
+`test_paths`, `python_paths`, `protected_paths`, `forbidden_files`,
+`allowed_plugins` (default empty), `breaking_api_mode` (`block`|`review`),
+`allow_dep_mismatch_review`, and `sandbox` limits.
+
+Notable semantics:
+
+- `pyproject.toml` is protected, but a change confined to
+  `[project.dependencies]` is `DEP_MANIFEST_CHANGED` (REVIEW), not BLOCK.
+  `requirements*.txt`, `uv.lock`, `poetry.lock`, `Pipfile.lock` changes are
+  also REVIEW.
+- A new dependency whose module is absent from the locked environment,
+  where runs fail only on that missing import and nothing else blocks,
+  downgrades to `DEP_ENV_MISMATCH` (REVIEW): rebuild the base image and
+  re-run. WITNESS never auto-installs from the network.
+- A verified parametrize refactor (Run B clean, Run C passed >= Run A
+  passed, no new skipped/xfailed) is REVIEW, not BLOCK.
+- `breaking_api_mode: "review"` downgrades a suspected breaking-API Run B
+  regression to REVIEW; in `block` mode it stays BLOCK with
+  `reason_code: API_BREAK_SUSPECTED`.
+
+## GitHub Actions
+
+See `examples/github-workflow.yml`. The orchestrator (trusted, default
+branch, may post status) is separated from the sandbox executor (no
+secrets, no write token, no network). Never run untrusted PR code in a
+`pull_request_target` job that holds secrets or a write token;
+`contents: read` alone is not a sandbox.
+
+## Known limitations, false positives, false negatives
+
+Honest limits of v0.1 — read before trusting a PASS:
+
+- **The in-process pytest runner cannot prove the test process itself is
+  honest.** Head code executes inside the test session and could in
+  principle forge JUnit/meta output or monkeypatch pytest internals. The
+  supervisor validates nonce, JUnit digest, and testcase counts against
+  collected nodeids, and `os._exit(0)` leaves meta missing (BLOCK), but a
+  determined in-process attacker can lie. The sandbox protects the **host**;
+  the AST/gate layers catch static sabotage; Run B catches honest
+  regressions. WITNESS is an integrity gate, not a proof of semantic
+  correctness or absolute security.
+- **Test-aware production code** (behaving differently under test) is not
+  detectable deterministically and is out of scope.
+- **Docker sandbox is implemented but UNVERIFIED** in the development
+  environment (no Docker available there). Its command construction is
+  unit-tested; network/write/fork-bomb/env-leak rejection still needs a
+  real Docker host run before the v0.1.0 release gate closes. The
+  fork-bomb case (spec case 17) is only meaningful under the Docker
+  `pids_limit`; the test suite covers the infinite-loop/timeout variant.
+- **False positives:** any change to a protected path blocks, including
+  legitimate `conftest.py` fixture additions and CI workflow edits — those
+  need a maintainer to land them via the base branch first. Legitimate new
+  skips, `sys.exit(0)` in production CLI code, and tests that write into
+  the repo tree also block. A flaky baseline (Run A not green) blocks
+  everything.
+- **False negatives:** semantic weakening that keeps assertion shape
+  (e.g. changing expected values to match buggy output), over-mocking via
+  fixtures defined in base, weakening via helper functions outside test
+  files, and dependency changes hidden in unparsed manifest formats.
+  AST checks are delta-only: sabotage already present in base is trusted.
+- **New dependencies** cannot pass until the locked environment/image is
+  rebuilt; they stop at REVIEW by design.
+- Only Python + pytest + git in v0.1. No SaaS, dashboard, billing, or
+  GitHub App. No claim of beating any other tool without a real benchmark.
+
+## Development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e . pytest
+.venv/bin/python -m pytest tests/test_adversarial.py
+```
+
+The suite generates fixture git repos programmatically (base + head
+commits) covering the 20 adversarial cases from the spec, path traversal,
+TOCTOU ref moves, clean refactor, dependency mismatch, breaking-API modes,
+reproducibility, and CLI exit codes.

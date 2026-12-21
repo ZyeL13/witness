@@ -1,0 +1,9 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+build/
+dist/
+# Cloned third-party repos used for real-repo testing (reports kept, clones not)
+real-repo-tests/pluggy/
+real-repo-tests/more-itertools/
