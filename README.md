@@ -131,10 +131,14 @@ Honest limits of v0.1 — read before trusting a PASS:
 - **Test-aware production code** (behaving differently under test) is not
   detectable deterministically and is out of scope.
 - **Docker sandbox verified 2026-12-21** on a real Docker host
-  (Docker 29.1.3): clean PASS, sabotage BLOCK, network isolation,
-  read-only `/work`, host-env canary absence, infinite-loop timeout
-  kill with no container left behind, fork bomb under `pids_limit`,
-  and the installed-module shadow forge all behaved as specified.
+  (Docker 29.1.3), 12 scenarios: clean PASS, sabotage BLOCK, network
+  isolation, read-only `/work`, host-env canary absence, infinite-loop
+  timeout kill with no container left behind, fork bomb under
+  `pids_limit`, installed-module shadow forge BLOCK, `/out` overflow
+  watchdog kill, memory-limit kill, uid 65534 + `CapEff=0` +
+  `NoNewPrivs=1` asserted from inside, `--pull=never` with an absent
+  image failing closed, and `env_lock_sha256` asserted equal to the
+  independently recomputed image-ID digest in every scenario.
   Evidence: `real-repo-tests/DOCKER-VERIFICATION.md`, reproducible via
   `real-repo-tests/docker_verify.py`. Caveat: that host could not reach
   Docker Hub, so the runner image was built from a Python 3.12 image

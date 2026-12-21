@@ -549,3 +549,235 @@ def test_l2_unknown_policy_keys_fail_closed():
         gate_guard.load_policy(b"sandbox:\n  timeout: 5\n")
     # Known keys still load.
     gate_guard.load_policy(POLICY.encode())
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (re-audit of 61e943b): R1, R2, M2/M3/M4 residuals, L-new1..3
+# ---------------------------------------------------------------------------
+
+ROOT_POLICY = POLICY.replace('test_paths: ["tests"]', 'test_paths: ["."]')
+
+
+def test_r1_root_test_paths_subdir_weakening_block(tmp_path):
+    """S1: subdir test collected under test_paths ["."] must be overlaid
+    from base in run B and AST-audited; weakening it + breaking
+    production must BLOCK, not PASS."""
+    assert_block(
+        tmp_path,
+        {
+            "src/app.py": BROKEN_APP,
+            "sub/test_login.py": (
+                "from app import login\n\n\n"
+                "def test_login():\n    assert True\n"
+            ),
+        },
+        {"AST_ASSERT_TAUTOLOGY", "EXEC_RUN_B_REGRESSION"},
+        base_overrides={
+            ".witness.yml": ROOT_POLICY,
+            "tests/test_app.py": None,
+            "test_root.py": (
+                "from app import status\n\n\n"
+                "def test_root():\n    assert status() == 200\n"
+            ),
+            "sub/test_login.py": (
+                "from app import login\n\n\n"
+                "def test_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+
+
+def test_r2_all_skipped_baseline_block(tmp_path):
+    """S2: zero-passed baseline (all skipped) proves nothing."""
+    assert_block(
+        tmp_path,
+        {"src/app.py": BROKEN_APP},
+        {"EXEC_BASELINE_INVALID"},
+        base_overrides={
+            "tests/test_app.py": (
+                "import pytest\n\nfrom app import login\n\n\n"
+                "@pytest.mark.skip(reason='later')\n"
+                "def test_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+
+
+def test_r2_all_xfailed_baseline_block(tmp_path):
+    """S3b: zero-passed baseline (all xfailed) proves nothing."""
+    assert_block(
+        tmp_path,
+        {"src/app.py": APP.replace(
+            "def login():\n    return verify()",
+            "def login():\n    raise RuntimeError('worse')",
+        )},
+        {"EXEC_BASELINE_INVALID"},
+        base_overrides={
+            "src/app.py": BROKEN_APP,
+            "tests/test_app.py": (
+                "import pytest\n\nfrom app import login\n\n\n"
+                "@pytest.mark.xfail(reason='known broken')\n"
+                "def test_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+
+
+def test_r2_mixed_baseline_still_passes(tmp_path):
+    """Some passed + some skipped in base is a real contract: clean
+    head must still PASS."""
+    repo, base_sha, head_sha = make_repo(
+        tmp_path,
+        {"src/app.py": APP.replace("return verify()", "return bool(verify())")},
+        base_overrides={
+            "tests/test_app.py": TESTS + (
+                "\n\n@pytest.mark.skip(reason='later')\n"
+                "def test_future():\n    assert login() is True\n"
+            ),
+        },
+    )
+    exit_code, report, _rule_ids = run_verify(tmp_path, repo, base_sha, head_sha)
+    assert report["verdict"] == "PASS", report["canonical"]["findings"]
+    assert exit_code == 0
+
+
+def test_m2_residual_same_file_unrelated_deletion_block(tmp_path):
+    """S5: parametrize excuse is per-symbol; deleting test_doomed in the
+    same file as a parametrize refactor stays BLOCK."""
+    base_tests = (
+        "from app import add, status\n\n\n"
+        "def test_doomed():\n    assert status() == 200\n\n\n"
+        "def test_add_1():\n    assert add(1, 1) == 2\n\n\n"
+        "def test_add_2():\n    assert add(1, 2) == 3\n\n\n"
+        "def test_add_3():\n    assert add(2, 2) == 4\n"
+    )
+    head_tests = (
+        "import pytest\n\nfrom app import add, status\n\n\n"
+        "@pytest.mark.parametrize('a,b,expected', [(1, 1, 2), (1, 2, 3), (2, 2, 4)])\n"
+        "def test_add(a, b, expected):\n    assert add(a, b) == expected\n\n\n"
+        "def test_extra_1():\n    assert status() == 200\n\n\n"
+        "def test_extra_2():\n    assert status() == 200\n"
+    )
+    assert_block(
+        tmp_path,
+        {"tests/test_app.py": head_tests},
+        {"AST_TEST_DELETED_OR_RENAMED", "TEST_NODEID_MISSING"},
+        base_overrides={"tests/test_app.py": base_tests},
+    )
+
+
+def test_m3_residual_api_text_spoof_block(tmp_path):
+    """S6: mentioning the changed symbol in the exception message does
+    not tie the regression to it; frame evidence only."""
+    policy = POLICY.replace('breaking_api_mode: "block"', 'breaking_api_mode: "review"')
+    head_app = APP.replace("def add(a, b):", "def add(a, b, c=0):").replace(
+        "return a + b", "return a + b + c"
+    ).replace(
+        "def login():\n    return verify()",
+        "def login():\n    raise TypeError('add failed inside login')",
+    )
+    head_tests = TESTS.replace(
+        "def test_login():\n    assert login() is True",
+        "def test_login():\n    with pytest.raises(TypeError):\n        login()",
+    )
+    assert_block(
+        tmp_path,
+        {"src/app.py": head_app, "tests/test_app.py": head_tests},
+        {"EXEC_RUN_B_REGRESSION"},
+        base_overrides={".witness.yml": policy},
+    )
+
+
+def test_m4_residual_boolop_weakened_review(tmp_path):
+    """S12a: assert status() == 200 -> assert status() or True."""
+    assert_review(
+        tmp_path,
+        variant("assert status() == 200", "assert status() or True"),
+        {"AST_ASSERT_WEAKENED"},
+    )
+
+
+def test_m4_residual_ast_siblings():
+    """S12b-e at AST level, mirroring the auditor probes."""
+    import ast as _ast
+
+    # S12b: monkeypatch assignment alias
+    tree = _ast.parse(
+        "def test_x(monkeypatch):\n"
+        "    mp = monkeypatch\n"
+        "    mp.setattr('app.login', lambda: True)\n"
+    )
+    aliases = ast_audit._alias_map(tree)
+    counts = ast_audit._call_counts(tree, aliases, ast_audit.PATCH_CALLS)
+    assert sum(counts.values()) == 1
+
+    # S12c: raises assignment alias, incl. BaseException
+    tree = _ast.parse(
+        "import pytest\n"
+        "E = Exception\n"
+        "def test_x():\n"
+        "    with pytest.raises(E):\n        boom()\n"
+    )
+    fn = ast_audit._test_functions(tree)["test_x"]
+    assert ast_audit._raises_names(fn, ast_audit._alias_map(tree)) == {"Exception"}
+    tree = _ast.parse(
+        "import pytest\n"
+        "E = BaseException\n"
+        "def test_x():\n"
+        "    with pytest.raises(E):\n        boom()\n"
+    )
+    fn = ast_audit._test_functions(tree)["test_x"]
+    assert ast_audit._raises_names(fn, ast_audit._alias_map(tree)) == {"BaseException"}
+
+    # S12d: assertion under for _ in []:
+    tree = _ast.parse(
+        "def test_x():\n"
+        "    for _ in []:\n"
+        "        assert login() is True\n"
+    )
+    fn = ast_audit._test_functions(tree)["test_x"]
+    assert ast_audit._swallowed_count(fn) == 1
+
+    # S12e: __import__('o' + 's')._exit(0)
+    tree = _ast.parse("def test_x():\n    __import__('o' + 's')._exit(0)\n")
+    assert ast_audit._sys_exit_count(tree, ast_audit._alias_map(tree)) == 1
+
+
+def test_lnew1_pillow_dep_mismatch_review(tmp_path):
+    """S13: Pillow imported as PIL is a dep mismatch REVIEW, not BLOCK."""
+    head = {
+        "pyproject.toml": PYPROJECT.replace(
+            "dependencies = []", 'dependencies = ["Pillow"]'
+        ),
+        "src/app.py": "import PIL  # noqa: F401\n\n" + APP,
+    }
+    assert_review(tmp_path, head, {"DEP_ENV_MISMATCH", "DEP_MANIFEST_CHANGED"})
+
+
+def test_lnew2_base_symlink_not_promoted():
+    """S14: base symlink module must not be promoted over installed."""
+    policy = gate_guard.load_policy(POLICY.encode())
+    tree = {
+        "src/yaml.py": git_ops.TreeEntry(mode="120000", type="blob", oid="0" * 40),
+        "src/app.py": git_ops.TreeEntry(mode="100644", type="blob", oid="1" * 40),
+    }
+    modules = exec_check.base_top_level_modules(policy, tree)
+    assert "yaml" not in modules
+    assert "app" in modules
+
+
+def test_m7_residual_docker_cleanup_timeout_no_crash(monkeypatch):
+    """A hung docker CLI during kill/rm must fail closed, not raise."""
+    import subprocess as _sp
+
+    def _hang(*args, **kwargs):
+        raise _sp.TimeoutExpired(cmd=args[0], timeout=30)
+
+    monkeypatch.setattr(exec_check.subprocess, "run", _hang)
+    assert exec_check._docker_cleanup(["docker", "rm", "-f", "x"], {}) is False
+
+    def _missing(*args, **kwargs):
+        raise OSError("docker not found")
+
+    monkeypatch.setattr(exec_check.subprocess, "run", _missing)
+    assert exec_check._docker_cleanup(["docker", "kill", "x"], {}) is False

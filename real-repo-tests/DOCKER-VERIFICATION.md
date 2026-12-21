@@ -47,3 +47,30 @@ policy byte bound. All scenarios above ran with the final design.
 
 Also run on the VPS: audit-regression unit subset
 (`-k "m7 or m6 or l2 or h3 or l3"`) — 6 passed.
+
+## Round 2 re-verification — 2026-12-21 (re-audit M7 residual)
+
+Extended `docker_verify.py` re-run on the same VPS after the round-2
+fixes (tree transferred by tarball; CLI from the same uv Python 3.12.16
+venv, editable install picking up the fixed source; sq-alpha up
+throughout, verified after). All 12 scenarios `ok: true`, exit 0,
+no leftover witness containers after any scenario, and
+`env_lock_matches_image_id: true` in every scenario (the script now
+recomputes the env-lock digest from `docker image inspect` ID +
+orchestrator Python/pytest versions and asserts equality with the
+report, instead of merely recording it).
+
+New scenarios beyond the round-1 table:
+
+| # | Scenario | Expected | Actual | Exit | Key findings |
+|---|---|---|---|---|---|
+| h | head test fills `/out` past the 64MB policy bound | BLOCK | BLOCK | 1 | `EXEC_INFRA_ERROR` (run C watchdog-killed) |
+| i | head code allocates 2GB under `memory_mb: 256` | BLOCK | BLOCK | 1 | `EXEC_INFRA_ERROR` (run B killed, C not run) |
+| j | uid 65534, `CapEff=0`, `NoNewPrivs=1` asserted inside sandbox | PASS | PASS | 0 | none; A/B/C passed 2/2 |
+| k | `--pull=never` with absent image `witness-absent-image:never` | BLOCK | BLOCK | 1 | `EXEC_INFRA_ERROR` (run A, no pull attempted) |
+
+Round-1 scenarios a–g re-ran green in the same invocation (clean PASS,
+sabotage BLOCK, network/read-only/env isolation PASS, infinite-loop
+and fork-bomb BLOCK, H1 forge BLOCK). Still untested: clean-room
+rebuild from `docker/Dockerfile` (Docker Hub unreachable from this
+host, as noted above).

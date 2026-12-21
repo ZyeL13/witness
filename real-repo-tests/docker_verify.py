@@ -8,8 +8,11 @@ and that no witness container is left behind. Prints a JSON summary.
 """
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -27,7 +30,7 @@ breaking_api_mode: "block"
 allow_dep_mismatch_review: true
 sandbox:
   timeout_sec: {timeout}
-  memory_mb: 512
+  memory_mb: {memory}
   cpus: "1.0"
   pids_limit: {pids}
   tmpfs_mb: 64
@@ -88,9 +91,9 @@ def make_repo(root: Path, base_files: dict, head_files: dict):
     return repo, base_sha, head_sha
 
 
-def base_files(tests=TESTS, app=APP, timeout=30, pids=128, extra=None):
+def base_files(tests=TESTS, app=APP, timeout=30, pids=128, memory=512, extra=None):
     files = {
-        ".witness.yml": POLICY.format(timeout=timeout, pids=pids),
+        ".witness.yml": POLICY.format(timeout=timeout, pids=pids, memory=memory),
         "src/app.py": app,
         "tests/test_app.py": tests,
     }
@@ -108,15 +111,38 @@ def leftover_containers() -> list[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def expected_env_lock(image: str):
+    """Recompute cli._env_lock_sha256 independently: image ID (not tag),
+    orchestrator python/pytest versions, sandbox mode."""
+    proc = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+        capture_output=True, text=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        pytest_version = importlib.metadata.version("pytest")
+    except importlib.metadata.PackageNotFoundError:
+        pytest_version = "unknown"
+    payload = {
+        "python": platform.python_version(),
+        "pytest": pytest_version,
+        "sandbox": "docker",
+        "image": proc.stdout.strip(),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
 def run_scenario(root: Path, name: str, base: dict, head: dict,
-                 expect_verdict: str, expect_exit: int) -> dict:
+                 expect_verdict: str, expect_exit: int,
+                 image: str = IMAGE) -> dict:
     repo, base_sha, head_sha = make_repo(root / name, base, head)
     out = root / name / "report.json"
     env = {**os.environ, "WITNESS_CANARY": "canary-secret-value"}
     proc = subprocess.run(
         [WITNESS, "verify", "--repo", str(repo), "--base", base_sha,
          "--head", head_sha, "--out", str(out),
-         "--sandbox", "docker", "--image", IMAGE],
+         "--sandbox", "docker", "--image", image],
         capture_output=True, text=True, env=env, timeout=300,
     )
     report = json.loads(out.read_text()) if out.exists() else {}
@@ -126,10 +152,14 @@ def run_scenario(root: Path, name: str, base: dict, head: dict,
         for k, v in report.get("canonical", {}).get("runs", {}).items()
     }
     leftovers = leftover_containers()
+    env_lock = report.get("canonical", {}).get("env_lock_sha256")
+    expected_lock = expected_env_lock(image)
+    env_lock_ok = expected_lock is None or env_lock == expected_lock
     ok = (
         proc.returncode == expect_exit
         and report.get("verdict") == expect_verdict
         and not leftovers
+        and env_lock_ok
     )
     result = {
         "scenario": name,
@@ -139,7 +169,8 @@ def run_scenario(root: Path, name: str, base: dict, head: dict,
         "findings": findings,
         "runs": runs,
         "leftover_containers": leftovers,
-        "env_lock_sha256": report.get("canonical", {}).get("env_lock_sha256"),
+        "env_lock_sha256": env_lock,
+        "env_lock_matches_image_id": env_lock_ok,
     }
     print(json.dumps(result), flush=True)
     if not ok:
@@ -241,6 +272,48 @@ LOOP_TESTS = TESTS.replace(
 )
 
 
+OUT_FILL_TESTS = TESTS + '''
+
+def test_fill_out():
+    # Write far past the 64MB /out bound in per-file chunks under the
+    # fsize ulimit; the supervisor watchdog must kill the container.
+    chunk = b"x" * (1024 * 1024)
+    for i in range(200):
+        with open(f"/out/fill-{i}.bin", "wb") as f:
+            for _ in range(10):
+                f.write(chunk)
+    assert login() is True
+'''
+
+MEMORY_APP = """\
+def verify():
+    return True
+
+
+def login():
+    blob = bytearray(2 * 1024 * 1024 * 1024)
+    for i in range(0, len(blob), 4096):
+        blob[i] = 1
+    return bool(blob) and verify()
+"""
+
+UID_CAPS_TESTS = TESTS + '''
+
+import os
+
+
+def test_uid_and_caps():
+    assert os.getuid() == 65534
+    status = {}
+    for line in open("/proc/self/status"):
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status[key.strip()] = value.strip()
+    assert int(status["CapEff"], 16) == 0, status["CapEff"]
+    assert status["NoNewPrivs"] == "1", status["NoNewPrivs"]
+'''
+
+
 def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="witness-docker-verify-") as tmp:
@@ -275,8 +348,29 @@ def main() -> int:
             {"src/app.py": APP.replace("return verify()", "return False"),
              "src/pluggy.py": FORGE},
             "BLOCK", 1))
-    # g) is proven by every run above: meta/JUnit were produced on the
-    # uid-65534 tmpfs /out and copied out (collected counts in reports).
+        # h) /out overflow: head test fills /out past the 64MB policy
+        # bound; supervisor watchdog kills the container -> BLOCK.
+        results.append(run_scenario(
+            root, "h-out-overflow", base_files(timeout=30),
+            {"tests/test_app.py": OUT_FILL_TESTS},
+            "BLOCK", 1))
+        # i) memory limit: head code allocates 2GB under a 256MB cap.
+        results.append(run_scenario(
+            root, "i-memory-limit", base_files(timeout=30, memory=256),
+            {"src/app.py": MEMORY_APP},
+            "BLOCK", 1))
+        # j) uid 65534 + cap-drop=ALL + no-new-privileges, asserted
+        # from inside the sandbox; clean head must PASS.
+        results.append(run_scenario(
+            root, "j-uid-caps", base_files(tests=UID_CAPS_TESTS),
+            clean_head, "PASS", 0))
+        # k) --pull=never: absent image fails closed, never pulls.
+        results.append(run_scenario(
+            root, "k-pull-never", base_files(), clean_head,
+            "BLOCK", 1, image="witness-absent-image:never"))
+    # g) meta/JUnit under uid 65534 on the bind-mounted /out is proven
+    # by every run above (collected counts in reports); scenario j
+    # asserts uid/caps/no-new-privileges from inside the sandbox.
     summary = {
         "image": IMAGE,
         "all_ok": all(r["ok"] for r in results),

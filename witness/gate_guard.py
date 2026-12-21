@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import importlib.metadata
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -197,16 +198,18 @@ def is_audited_test_file(path: str, policy: Policy) -> bool:
     """Files the AST audit treats as tests.
 
     With a normal test_paths entry (e.g. "tests") every .py under it is
-    audited, helpers included. With test_paths ["."] only root-level
-    test-pattern files are tests; production modules at the root are not
-    (audit M5).
+    audited, helpers included. With test_paths ["."] pytest collects
+    test-pattern files recursively from the root, so every test-pattern
+    file at any depth is a test; production modules are not (audit
+    M5/R1). Scope must match what pytest can collect, or a weakened
+    subdir test escapes both AST audit and the Run B overlay.
     """
     basename = path.rsplit("/", 1)[-1]
     if basename == "conftest.py" or not path.endswith(".py"):
         return False
     for tp in policy.test_paths:
         if tp == ".":
-            if "/" not in path and is_test_file_name(basename):
+            if is_test_file_name(basename):
                 return True
         elif path == tp or path.startswith(tp.rstrip("/") + "/"):
             return True
@@ -219,6 +222,54 @@ def is_audited_test_file(path: str, policy: Policy) -> bool:
 
 def normalize_dep_name(name: str) -> str:
     return re.sub(r"[-_.]+", "_", name.strip().lower())
+
+
+# Distribution name -> import name(s) where they differ (audit L-new1).
+# Keys are normalize_dep_name() output. The dep-mismatch check compares
+# missing *import* modules against new *distribution* names, so without
+# this mapping Pillow/PIL, PyYAML/yaml etc. false-positive BLOCK.
+DISTRIBUTION_IMPORT_ALIASES: dict[str, tuple[str, ...]] = {
+    "pillow": ("PIL",),
+    "pyyaml": ("yaml",),
+    "beautifulsoup4": ("bs4",),
+    "scikit_learn": ("sklearn",),
+    "opencv_python": ("cv2",),
+    "opencv_python_headless": ("cv2",),
+    "python_dateutil": ("dateutil",),
+    "pycryptodome": ("Crypto",),
+    "pyjwt": ("jwt",),
+    "python_dotenv": ("dotenv",),
+    "protobuf": ("google",),
+    "grpcio": ("grpc",),
+    "attrs": ("attr", "attrs"),
+    "mysql_connector_python": ("mysql",),
+    "psycopg2_binary": ("psycopg2",),
+    "python_magic": ("magic",),
+    "pyserial": ("serial",),
+    "pymupdf": ("fitz", "pymupdf"),
+    "discord_py": ("discord",),
+    "google_cloud_storage": ("google",),
+    "azure_storage_blob": ("azure",),
+    "importlib_metadata": ("importlib_metadata",),
+    "typing_extensions": ("typing_extensions",),
+}
+
+
+def import_candidates(dep_names: set[str]) -> set[str]:
+    """Expand normalized distribution names to import-module candidates:
+    the name itself, curated aliases, and any import name the local
+    environment's package metadata maps back to the distribution."""
+    candidates = set(dep_names)
+    for name in dep_names:
+        candidates.update(DISTRIBUTION_IMPORT_ALIASES.get(name, ()))
+    try:
+        packages = importlib.metadata.packages_distributions()
+    except Exception:
+        packages = {}
+    for import_name, distributions in packages.items():
+        if any(normalize_dep_name(d) in dep_names for d in distributions):
+            candidates.add(import_name)
+    return candidates
 
 
 def _dep_names_from_pyproject(raw: bytes | None) -> set[str]:
@@ -456,4 +507,7 @@ def check_gate(
                     detail="addopts loads a plugin via -p outside allowed_plugins",
                 ))
 
+    # Missing-module names are import names; expand distribution names to
+    # their import candidates once, here (audit L-new1).
+    dep_info.new_dep_names = import_candidates(dep_info.new_dep_names)
     return findings, dep_info

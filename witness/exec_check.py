@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import CONFIG_BASENAMES, Policy, is_test_file_name, under_test_paths
+from .gate_guard import CONFIG_BASENAMES, Policy, is_test_file_name
 from .verdict import Finding
 
 RUNNER_PATH = Path(__file__).resolve().parent / "runner.py"
@@ -38,6 +38,9 @@ class RunResult:
     collection_error_missing: list[list[str]] = field(default_factory=list)
     failure_texts: dict[str, str] = field(default_factory=dict)
     outcome_error_types: dict[str, list[str]] = field(default_factory=dict)
+    # nodeid -> [{path, lineno, function, callees}] from the runner's
+    # traceback capture; breaking-API tie evidence (audit M3 residual).
+    failure_frames: dict[str, list[dict]] = field(default_factory=dict)
     pytest_exit_code: int | None = None
     infra_error: bool = False
     infra_detail: str = ""
@@ -77,9 +80,10 @@ def _is_overlay_path(path: str, policy: Policy) -> bool:
         return True
     for tp in policy.test_paths:
         if tp == ".":
-            # Root tests: only test-pattern files overlay; production
-            # modules at the root stay head code (audit M5).
-            if "/" not in path and is_test_file_name(basename):
+            # Root test_paths: pytest collects test-pattern files at any
+            # depth, so all of them overlay from base; production modules
+            # stay head code (audit M5/R1).
+            if is_test_file_name(basename):
                 return True
         elif path == tp or path.startswith(tp.rstrip("/") + "/"):
             return True
@@ -90,7 +94,12 @@ def base_top_level_modules(policy: Policy, base_tree: dict) -> list[str]:
     """Project's own top-level modules in base, under policy python_paths.
     The runner promotes exactly these over installed distributions (H1)."""
     modules: set[str] = set()
-    for path in base_tree:
+    for path, entry in base_tree.items():
+        # A base symlink must not license promotion over an installed
+        # distribution: head could replace it with a real shadow module
+        # (audit L-new2).
+        if getattr(entry, "mode", None) == "120000":
+            continue
         for root in policy.python_paths:
             if root == ".":
                 rel = path
@@ -258,6 +267,19 @@ def docker_image_id(image: str) -> str:
     return image_id
 
 
+def _docker_cleanup(args: list[str], env: dict) -> bool:
+    """docker kill/rm that can never crash verify (audit M7 residual):
+    a hung docker CLI returns False and the caller fails closed with a
+    report instead of raising TimeoutExpired with no report at all."""
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, timeout=30, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def _validate_run_output(result: RunResult, out_dir: Path, nonce: str) -> None:
     """Supervisor-side validation of meta + JUnit. Anything missing, forged,
     or inconsistent is an infra error (fail-closed)."""
@@ -324,6 +346,7 @@ def _validate_run_output(result: RunResult, out_dir: Path, nonce: str) -> None:
     result.collection_error_missing = list(meta.get("collection_error_missing") or [])
     result.failure_texts = dict(meta.get("failure_texts") or {})
     result.outcome_error_types = dict(meta.get("outcome_error_types") or {})
+    result.failure_frames = dict(meta.get("failure_frames") or {})
     result.pytest_exit_code = meta.get("pytest_exit_code")
     counts = result.counts()
     # pytest exit code must agree with reported outcomes (audit H3):
@@ -437,22 +460,29 @@ def run_once(
                 timed_out = not out_overflow
                 if sandbox == "docker":
                     # Kill the container itself, not just the client, so
-                    # it cannot outlive the wall clock (audit M7).
-                    subprocess.run(
-                        ["docker", "kill", container_name],
-                        capture_output=True, timeout=30, env=env,
-                    )
+                    # it cannot outlive the wall clock (audit M7). A hung
+                    # docker CLI must not crash verify (M7 residual).
+                    _docker_cleanup(["docker", "kill", container_name], env)
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     proc.kill()
-                proc.communicate()
+                try:
+                    proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
                 break
         if sandbox == "docker":
-            subprocess.run(
-                ["docker", "rm", "-f", container_name],
-                capture_output=True, timeout=30, env=env,
-            )
+            if not _docker_cleanup(["docker", "rm", "-f", container_name], env):
+                # Container may still exist; fail closed, but still emit
+                # a report (M7 residual).
+                result.infra_error = True
+                result.infra_detail = (
+                    f"docker cleanup failed for container {container_name}; "
+                    "it may still be running"
+                )
+                result.status = "infra_error"
         if out_overflow:
             result.infra_error = True
             result.infra_detail = (
@@ -496,13 +526,28 @@ def _nodeid_detail(nodeids: list[str]) -> str:
     return ", ".join(shown) + suffix
 
 
+def _parametrize_related(deleted_name: str, parametrized_names: set[str]) -> bool:
+    """A deleted test is plausibly replaced by a parametrized test only
+    when the names relate: test_add_1..3 -> test_add (deleted name is the
+    parametrized name plus a suffix), or the same name gaining cases.
+    An unrelated deletion in the same file is not excused (audit M2
+    residual)."""
+    deleted = deleted_name.rsplit(".", 1)[-1].split("[", 1)[0]
+    for name in parametrized_names:
+        candidate = name.rsplit(".", 1)[-1]
+        if deleted == candidate or deleted.startswith(candidate + "_"):
+            return True
+    return False
+
+
 def compare_runs(
     a: RunResult, b: RunResult, c: RunResult, *,
-    parametrize_files: set[str] | None = None,
+    parametrize_files: dict[str, set[str]] | None = None,
 ) -> tuple[list[Finding], dict]:
     """Returns (findings, flags). Flags drive reconciliation in cli.py:
-    parametrize_ok + parametrize_files (per-file scoping, audit M2)."""
-    parametrize_files = parametrize_files or set()
+    parametrize_ok + parametrize_files {file: parametrized test names}
+    (per-symbol scoping, audit M2 residual)."""
+    parametrize_files = parametrize_files or {}
     findings: list[Finding] = []
     flags: dict = {"parametrize_ok": False, "parametrize_files": parametrize_files}
 
@@ -527,6 +572,7 @@ def compare_runs(
             reason_code="BASELINE_NOT_GREEN",
             detail="run A (base tests + base code) is not green; baseline is broken or flaky",
         ))
+    a_passed = a.passed_nodeids()
     if not a.infra_error and a.status != "not_run" and len(a.collected) == 0:
         # Empty baseline proves nothing: fail closed (audit H3).
         findings.append(Finding(
@@ -534,8 +580,18 @@ def compare_runs(
             reason_code="BASELINE_EMPTY",
             detail="run A collected zero tests; there is no baseline contract to prove against",
         ))
-
-    a_passed = a.passed_nodeids()
+    elif a.status == "passed" and not a_passed:
+        # Zero-passed baseline (all skipped/xfailed) proves nothing
+        # either, whatever the collected count (audit R2).
+        findings.append(Finding(
+            "EXEC_BASELINE_INVALID", "BLOCK",
+            reason_code="BASELINE_ZERO_PASSED",
+            detail=(
+                f"run A collected {len(a.collected)} tests but zero passed "
+                "(all skipped/xfailed); there is no baseline contract to "
+                "prove against"
+            ),
+        ))
     a_counts = a.counts()
 
     # --- Run B: regression against the old contract -------------------------
@@ -598,13 +654,19 @@ def compare_runs(
 
         missing = sorted(n for n in a_passed if n not in c.outcomes)
         if missing:
-            # Per-file scoping (audit M2): only missing nodeids from files
-            # where parametrize was actually added may downgrade.
-            def _nodeid_file(nodeid: str) -> str:
-                return nodeid.split("::", 1)[0]
+            # Per-symbol scoping (audit M2 residual): only missing
+            # nodeids plausibly replaced by a newly parametrized test in
+            # the same file may downgrade; an unrelated same-file
+            # deletion stays BLOCK.
+            def _explained(nodeid: str) -> bool:
+                if not parametrize_ok:
+                    return False
+                nodeid_file = nodeid.split("::", 1)[0]
+                names = parametrize_files.get(nodeid_file) or set()
+                deleted = nodeid.split("::", 1)[1] if "::" in nodeid else nodeid
+                return _parametrize_related(deleted, names)
 
-            explained = [n for n in missing
-                         if parametrize_ok and _nodeid_file(n) in parametrize_files]
+            explained = [n for n in missing if _explained(n)]
             unexplained = [n for n in missing if n not in explained]
             if explained:
                 findings.append(Finding(

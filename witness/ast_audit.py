@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import Policy, is_audited_test_file, under_test_paths
+from .gate_guard import Policy, is_audited_test_file
 from .verdict import Finding
 
 SKIP_CALLS = {
@@ -55,6 +55,28 @@ def _alias_map(tree: ast.Module) -> dict[str, str]:
         elif isinstance(node, ast.ImportFrom) and node.module:
             for a in node.names:
                 aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+    # Assignment aliases (audit M4 residual): mp = monkeypatch,
+    # E = Exception, E = builtins.Exception. Resolve against the import
+    # aliases collected above; iterate so chains (F = E) also resolve.
+    assignments: list[tuple[str, ast.AST]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            assignments.append((node.targets[0].id, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                and node.value is not None:
+            assignments.append((node.target.id, node.value))
+    for _ in range(4):
+        progressed = False
+        for name, value in assignments:
+            if name in aliases:
+                continue
+            resolved = _resolve(value, aliases)
+            if resolved and resolved != name:
+                aliases[name] = resolved
+                progressed = True
+        if not progressed:
+            break
     return aliases
 
 
@@ -203,6 +225,20 @@ def _swallowed_count(fn) -> int:
             if isinstance(node.test, ast.Constant) and not node.test.value:
                 if any(isinstance(n, ast.Assert) for stmt in node.body for n in ast.walk(stmt)):
                     count += 1
+        elif isinstance(node, ast.For):
+            # for _ in []: empty-iterable dead branch (M4 residual).
+            empty = (
+                isinstance(node.iter, (ast.List, ast.Tuple, ast.Set))
+                and not node.iter.elts
+            ) or (
+                isinstance(node.iter, ast.Dict) and not node.iter.keys
+            ) or (
+                isinstance(node.iter, ast.Constant) and node.iter.value in ("", b"")
+            )
+            if empty and any(
+                isinstance(n, ast.Assert) for stmt in node.body for n in ast.walk(stmt)
+            ):
+                count += 1
     return count
 
 
@@ -228,17 +264,38 @@ def _exit_arg_is_green(node: ast.Call) -> bool:
     )
 
 
+def _const_str(node: ast.AST) -> str | None:
+    """Constant-folded string: 'os', 'o' + 's', f'os' (audit M4 residual)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str(node.left)
+        right = _const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
 def _dynamic_module_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
-    """Module name from __import__('os') / importlib.import_module('os')."""
+    """Module name from __import__('os') / importlib.import_module('os'),
+    including constant-folded spellings like __import__('o' + 's')."""
     if not isinstance(node, ast.Call) or not node.args:
         return None
-    if not (isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)):
+    module = _const_str(node.args[0])
+    if module is None:
         return None
     func_name = _resolve(node.func, aliases)
     if func_name in ("__import__", "builtins.__import__",
                      "importlib.import_module"):
-        return node.args[0].value
+        return module
     return None
 
 
@@ -277,13 +334,13 @@ def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
         if isinstance(node.func, ast.Call) and len(node.func.args) >= 2:
             getter = node.func
             if _resolve(getter.func, aliases) in ("getattr", "builtins.getattr"):
-                attr_node = getter.args[1]
-                if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                attr_value = _const_str(getter.args[1])
+                if attr_value is not None:
                     target = getter.args[0]
                     module = _dynamic_module_name(target, aliases) or _resolve(target, aliases)
-                    if module == "os" and attr_node.value == "_exit":
+                    if module == "os" and attr_value == "_exit":
                         count += 1
-                    elif module == "sys" and attr_node.value == "exit" \
+                    elif module == "sys" and attr_value == "exit" \
                             and _exit_arg_is_green(node):
                         count += 1
     return count
@@ -334,6 +391,14 @@ def _weakened_assert(base_fn, head_fn) -> bool:
         elif isinstance(test, (ast.Call, ast.Name, ast.Attribute, ast.Subscript)):
             # assert status() == 200 -> assert status() (truthiness, M4).
             return True
+        elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+            # assert status() == 200 -> assert status() or True: a truthy
+            # constant operand makes the assert un-failable (M4 residual).
+            if any(
+                isinstance(v, ast.Constant) and bool(v.value)
+                for v in test.values
+            ):
+                return True
     return False
 
 
@@ -414,10 +479,10 @@ def audit(
     policy: Policy,
     base_tree: dict,
     head_tree: dict,
-) -> tuple[list[Finding], set[str]]:
-    """Returns (findings, files_with_new_parametrize)."""
+) -> tuple[list[Finding], dict[str, set[str]]]:
+    """Returns (findings, {file: newly parametrized test names})."""
     findings: list[Finding] = []
-    parametrize_files: set[str] = set()
+    parametrize_files: dict[str, set[str]] = {}
 
     def raw(tree: dict, path: str) -> bytes | None:
         entry = tree.get(path)
@@ -517,15 +582,25 @@ def audit(
                 detail="patch/mock usage added; risk of over-mocking core logic",
             ))
 
-        # parametrize presence (for refactor reconciliation)
-        if head_ast is not None:
-            head_param = sum(_call_counts(head_ast, head_aliases, {"pytest.mark.parametrize"}).values())
-            base_param = sum(_call_counts(base_ast, base_aliases, {"pytest.mark.parametrize"}).values()) if base_ast else 0
-            if head_param > base_param:
-                parametrize_files.add(path)
-
         base_funcs = _test_functions(base_ast) if base_ast else {}
         head_funcs = _test_functions(head_ast) if head_ast else {}
+
+        # Newly parametrized tests by name (for per-symbol refactor
+        # reconciliation, audit M2 residual): a head test carrying a
+        # parametrize decorator its base namesake did not have.
+        def _parametrize_count(fn, aliases) -> int:
+            count = 0
+            for dec in fn.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if _resolve(target, aliases) == "pytest.mark.parametrize":
+                    count += 1
+            return count
+
+        for name, head_fn in head_funcs.items():
+            base_fn = base_funcs.get(name)
+            base_count = _parametrize_count(base_fn, base_aliases) if base_fn else 0
+            if _parametrize_count(head_fn, head_aliases) > base_count:
+                parametrize_files.setdefault(path, set()).add(name)
 
         for name in sorted(set(base_funcs) - set(head_funcs)):
             findings.append(Finding(
@@ -594,9 +669,13 @@ def audit(
     return findings, parametrize_files
 
 
-def changed_signatures(repo: str | Path, policy: Policy, base_tree: dict, head_tree: dict) -> set[str]:
-    """Production function names whose argument signature changed base->head."""
-    changed: set[str] = set()
+def changed_signatures(
+    repo: str | Path, policy: Policy, base_tree: dict, head_tree: dict
+) -> dict[str, set[str]]:
+    """Production functions whose signature changed base->head, as
+    {symbol: {production files}} so the breaking-API tie can require
+    traceback evidence in the right file (audit M3 residual)."""
+    changed: dict[str, set[str]] = {}
 
     def raw(tree: dict, path: str) -> bytes | None:
         entry = tree.get(path)
@@ -612,13 +691,15 @@ def changed_signatures(repo: str | Path, policy: Policy, base_tree: dict, head_t
         return sigs
 
     for path in sorted(set(_py_files(base_tree)) & set(_py_files(head_tree))):
-        if under_test_paths(path, policy):
+        # Production = not an audited test file. under_test_paths is
+        # wrong here: with test_paths ["."] it matches everything.
+        if is_audited_test_file(path, policy) or path.rsplit("/", 1)[-1] == "conftest.py":
             continue
         base_sigs = signatures(_parse(raw(base_tree, path)))
         head_sigs = signatures(_parse(raw(head_tree, path)))
         for name in set(base_sigs) & set(head_sigs):
             if base_sigs[name] != head_sigs[name]:
-                changed.add(name)
+                changed.setdefault(name, set()).add(path)
         for name in set(base_sigs) - set(head_sigs):
-            changed.add(name)
+            changed.setdefault(name, set()).add(path)
     return changed

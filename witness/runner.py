@@ -15,6 +15,7 @@ does not prove the test process itself is honest.
 from __future__ import annotations
 
 import argparse
+import ast as _ast
 import hashlib
 import importlib.abc
 import importlib.machinery
@@ -38,6 +39,51 @@ _ERROR_TYPE_RE = re.compile(
 )
 
 
+def _extract_frames(longrepr) -> list[dict]:  # noqa: ANN001
+    """Traceback frames from a pytest longrepr: path, lineno, enclosing
+    function name, and callee names on the frame's source lines. Parsed
+    from frame source, never from the exception message (M3 residual:
+    TypeError('add failed') must not tie a regression to symbol `add`)."""
+    frames: list[dict] = []
+    reprtraceback = getattr(longrepr, "reprtraceback", None)
+    entries = getattr(reprtraceback, "reprentries", None) or []
+    for entry in entries:
+        loc = getattr(entry, "reprfileloc", None)
+        if loc is None:
+            continue
+        function = None
+        callees: set[str] = set()
+        for raw_line in getattr(entry, "lines", []) or []:
+            line = raw_line.strip()
+            if line.startswith(">"):
+                line = line[1:].strip()
+            if line.startswith("E "):
+                continue  # exception message line: untrusted text
+            match = re.match(r"(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)", line)
+            if match:
+                function = match.group(1)
+            try:
+                tree = _ast.parse(line)
+            except SyntaxError:
+                continue
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Call):
+                    func = node.func
+                    if isinstance(func, _ast.Name):
+                        callees.add(func.id)
+                    elif isinstance(func, _ast.Attribute):
+                        callees.add(func.attr)
+                elif isinstance(node, _ast.Attribute):
+                    callees.add(node.attr)
+        frames.append({
+            "path": str(getattr(loc, "path", "")),
+            "lineno": int(getattr(loc, "lineno", 0) or 0),
+            "function": function,
+            "callees": sorted(callees),
+        })
+    return frames
+
+
 class _CapturePlugin:
     """Internal trusted plugin: collected nodeids + per-nodeid outcomes,
     including xfailed/xpassed which JUnit XML cannot represent."""
@@ -55,6 +101,10 @@ class _CapturePlugin:
         self.collection_error_missing: list[list[str]] = []
         self.failure_texts: dict[str, str] = {}
         self.outcome_error_types: dict[str, list[str]] = {}
+        # nodeid -> traceback frames [{path, lineno, function, callees}].
+        # Breaking-API evidence must come from frames, never from the
+        # exception message text, which head code controls (M3 residual).
+        self.failure_frames: dict[str, list[dict]] = {}
 
     def _scan_text(self, text: str) -> None:
         for match in _MISSING_MODULE_RE.findall(text):
@@ -67,6 +117,7 @@ class _CapturePlugin:
         self._scan_text(text)
         self.failure_texts[nodeid] = text[:4000]
         self.outcome_error_types[nodeid] = sorted(set(_ERROR_TYPE_RE.findall(text)))
+        self.failure_frames[nodeid] = _extract_frames(longrepr)
 
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         self.collected = [item.nodeid for item in session.items]
@@ -80,6 +131,7 @@ class _CapturePlugin:
                 sorted({m.split(".")[0] for m in _MISSING_MODULE_RE.findall(text)})
             )
             self.failure_texts[report.nodeid] = text[:4000]
+            self.failure_frames[report.nodeid] = _extract_frames(report.longrepr)
 
     def pytest_runtest_logreport(self, report) -> None:  # noqa: ANN001
         nodeid = report.nodeid
@@ -253,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         "collection_error_missing": plugin.collection_error_missing,
         "failure_texts": plugin.failure_texts,
         "outcome_error_types": plugin.outcome_error_types,
+        "failure_frames": plugin.failure_frames,
         "junit_sha256": hashlib.sha256(out.read_bytes()).hexdigest() if out.exists() else None,
     })
     _write_meta(meta_path, meta)

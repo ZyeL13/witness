@@ -70,7 +70,7 @@ def _reconcile(
     flags: dict,
     policy: Policy,
     dep_info: DepInfo,
-    signature_changes: set[str],
+    signature_changes: dict[str, set[str]],
 ) -> list[Finding]:
     """Reconcile static findings with execution evidence (spec section 6)."""
     import re
@@ -79,14 +79,16 @@ def _reconcile(
     out = list(findings)
 
     # Parametrize refactor: AST deletions explained by verified parametrize
-    # replacement downgrade, scoped to files where parametrize was added
-    # (audit M2). Unrelated deletions stay BLOCK.
+    # replacement downgrade, scoped per symbol (audit M2 residual): the
+    # deleted name must relate to a newly parametrized test in the same
+    # file. Unrelated same-file deletions stay BLOCK.
     if flags.get("parametrize_ok"):
-        parametrize_files = flags.get("parametrize_files") or set()
+        parametrize_files = flags.get("parametrize_files") or {}
         out = [
             f for f in out
             if not (f.rule_id == "AST_TEST_DELETED_OR_RENAMED"
-                    and f.file in parametrize_files)
+                    and exec_check._parametrize_related(
+                        f.symbol or "", parametrize_files.get(f.file) or set()))
         ]
 
     # Shadow module escalates if run B actually regressed.
@@ -163,20 +165,36 @@ def _reconcile(
     api_types = {"TypeError", "ImportError", "AttributeError"}
 
     def _nodeid_api_explained(nodeid: str) -> bool:
+        # Frame evidence only (audit M3 residual): the exception message
+        # is head-controlled text and proves nothing. A regression is
+        # explained when a traceback frame either executes inside the
+        # changed symbol in the production file where its signature
+        # changed, or calls/accesses that symbol on the failing line
+        # (the genuine missing-argument TypeError shape, where the frame
+        # is the call site).
         types = set(b.outcome_error_types.get(nodeid, []))
-        text = b.failure_texts.get(nodeid, "")
+        frames = b.failure_frames.get(nodeid, [])
         if not types & api_types:
-            # Collection-error regression: check the module error text.
+            # Collection-error regression: frames/types recorded under
+            # the module nodeid.
             nodeid_file = nodeid.split("::", 1)[0]
-            text = b.failure_texts.get(nodeid_file, text)
+            frames = b.failure_frames.get(nodeid_file, frames)
+            text = b.failure_texts.get(nodeid_file, "")
             types = set(re.findall(
                 r"(TypeError|ImportError|AttributeError)\b", text))
             if not types & api_types:
                 return False
-        return any(
-            re.search(rf"\b{re.escape(symbol)}\b", text)
-            for symbol in signature_changes
-        )
+        for symbol, files in signature_changes.items():
+            for frame in frames:
+                frame_path = str(frame.get("path", "")).replace("\\", "/")
+                if frame.get("function") == symbol and any(
+                    frame_path == f or frame_path.endswith("/" + f)
+                    for f in files
+                ):
+                    return True
+                if symbol in (frame.get("callees") or []):
+                    return True
+        return False
 
     api_break = bool(
         b_regressed
