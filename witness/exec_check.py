@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import CONFIG_BASENAMES, Policy, is_test_file_name
+from .gate_guard import CONFIG_BASENAMES, CollectionPatterns, Policy
 from .verdict import Finding
 
 RUNNER_PATH = Path(__file__).resolve().parent / "runner.py"
@@ -72,18 +72,28 @@ class RunResult:
 # Snapshot preparation
 # --------------------------------------------------------------------------
 
-def _is_overlay_path(path: str, policy: Policy) -> bool:
+def _is_overlay_path(
+    path: str,
+    policy: Policy,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
+) -> bool:
+    """Run B overlay scope = collection scope (audit M5/R1/R3): every
+    file pytest can collect under base policy + base config overlays
+    from base, whatever its name; head-only collected files are
+    deleted. Files seen in Run A's nodeids overlay even if no pattern
+    predicts them (custom collection hooks in base conftest)."""
     basename = path.rsplit("/", 1)[-1]
     if basename == "conftest.py":
         return True
     if "/" not in path and basename in CONFIG_BASENAMES:
         return True
+    if collected_files and path in collected_files:
+        return True
+    patterns = patterns or CollectionPatterns()
     for tp in policy.test_paths:
         if tp == ".":
-            # Root test_paths: pytest collects test-pattern files at any
-            # depth, so all of them overlay from base; production modules
-            # stay head code (audit M5/R1).
-            if is_test_file_name(basename):
+            if patterns.is_test_file_name(basename):
                 return True
         elif path == tp or path.startswith(tp.rstrip("/") + "/"):
             return True
@@ -122,6 +132,8 @@ def prepare_snapshot(
     base_tree: dict,
     head_tree: dict,
     dest: Path,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
 ) -> None:
     """Fresh immutable snapshot per run, from resolved SHAs only.
 
@@ -139,13 +151,13 @@ def prepare_snapshot(
         # rmtree a test_path: with test_paths ["."] that would delete the
         # whole snapshot (audit M5).
         for path in sorted(head_tree):
-            if _is_overlay_path(path, policy):
+            if _is_overlay_path(path, policy, patterns, collected_files):
                 target = dest / path
                 if target.exists() or target.is_symlink():
                     target.unlink()
         # Overlay the same areas from base.
         for path in sorted(base_tree):
-            if _is_overlay_path(path, policy):
+            if _is_overlay_path(path, policy, patterns, collected_files):
                 git_ops.write_entry(repo, dest, path, base_tree[path])
     else:
         raise ValueError(f"unknown run {run!r}")
@@ -153,8 +165,9 @@ def prepare_snapshot(
 
 def extract_base_config(repo: str | Path, base_tree: dict, cfg_dir: Path) -> Path:
     """Forced pytest config from base: pytest.ini, else pyproject.toml with
-    [tool.pytest.ini_options], else an empty config so head config discovery
-    can never apply."""
+    [tool.pytest.ini_options], else setup.cfg/tox.ini, else an empty
+    config so head config discovery can never apply. Must mirror
+    gate_guard.parse_collection_patterns."""
     cfg_dir.mkdir(parents=True, exist_ok=True)
     if "pytest.ini" in base_tree:
         target = cfg_dir / "pytest.ini"
@@ -169,6 +182,11 @@ def extract_base_config(repo: str | Path, base_tree: dict, cfg_dir: Path) -> Pat
         if isinstance(data.get("tool", {}).get("pytest", {}).get("ini_options"), dict):
             target = cfg_dir / "pyproject.toml"
             target.write_bytes(raw)
+            return target
+    for name in ("setup.cfg", "tox.ini"):
+        if name in base_tree:
+            target = cfg_dir / name
+            target.write_bytes(git_ops.read_blob(repo, base_tree[name].oid))
             return target
     target = cfg_dir / "pytest.ini"
     target.write_text("[pytest]\n")
@@ -386,13 +404,16 @@ def run_once(
     cfg_file: Path,
     sandbox: str,
     image: str = DEFAULT_DOCKER_IMAGE,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
 ) -> RunResult:
     result = RunResult(name=run)
     nonce = secrets.token_hex(8)
     snapshot = work_root / f"snapshot-{run}"
     out_dir = work_root / f"out-{run}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    prepare_snapshot(repo, run, policy, base_tree, head_tree, snapshot)
+    prepare_snapshot(repo, run, policy, base_tree, head_tree, snapshot,
+                     patterns=patterns, collected_files=collected_files)
     manifest_before = git_ops.snapshot_manifest(snapshot)
     git_ops.make_readonly(snapshot)
 
@@ -528,15 +549,22 @@ def _nodeid_detail(nodeids: list[str]) -> str:
 
 def _parametrize_related(deleted_name: str, parametrized_names: set[str]) -> bool:
     """A deleted test is plausibly replaced by a parametrized test only
-    when the names relate: test_add_1..3 -> test_add (deleted name is the
-    parametrized name plus a suffix), or the same name gaining cases.
-    An unrelated deletion in the same file is not excused (audit M2
-    residual)."""
-    deleted = deleted_name.rsplit(".", 1)[-1].split("[", 1)[0]
+    when the names relate by numeric/case suffix: test_add_1..3 ->
+    test_add, or the same name gaining cases. Prefix alone does not
+    excuse test_add_security (audit M2 residual)."""
+    deleted = deleted_name.replace("::", ".").split("[", 1)[0]
     for name in parametrized_names:
-        candidate = name.rsplit(".", 1)[-1]
-        if deleted == candidate or deleted.startswith(candidate + "_"):
+        candidate = name.replace("::", ".")
+        # Same qualified name gaining cases, or numeric/case suffixes
+        # (test_add_1, test_add_case2). A semantic suffix such as
+        # test_add_security is a different test, not a replaced case
+        # (audit M2 residual, probe S6b).
+        if deleted == candidate:
             return True
+        if deleted.startswith(candidate + "_"):
+            suffix = deleted[len(candidate) + 1:]
+            if re.fullmatch(r"\d+|case_?\d*", suffix):
+                return True
     return False
 
 

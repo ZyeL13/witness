@@ -6,6 +6,7 @@ Policy always comes from the base commit. A PR cannot loosen its own gate.
 from __future__ import annotations
 
 import ast
+import configparser
 import fnmatch
 import importlib.metadata
 import re
@@ -188,28 +189,138 @@ def under_test_paths(path: str, policy: Policy) -> bool:
     )
 
 
-def is_test_file_name(basename: str) -> bool:
-    return basename.startswith("test_") and basename.endswith(".py") or (
-        basename.endswith("_test.py")
-    )
+@dataclass
+class CollectionPatterns:
+    """Pytest collection patterns from the BASE config (audit R3).
+
+    Scope (AST audit + Run B overlay) is derived from what pytest can
+    actually collect under base policy + base config, not from a
+    hardcoded filename list: a base config with
+    python_files = ["check_*.py"] makes check_*.py a test file, and it
+    must be overlaid/audited exactly like test_*.py. Defaults are
+    pytest's own.
+    """
+    python_files: tuple[str, ...] = ("test_*.py", "*_test.py")
+    python_classes: tuple[str, ...] = ("Test*",)
+    python_functions: tuple[str, ...] = ("test_*",)
+
+    def is_test_file_name(self, basename: str) -> bool:
+        return any(fnmatch.fnmatchcase(basename, p) for p in self.python_files)
+
+    def is_test_function_name(self, name: str) -> bool:
+        return any(fnmatch.fnmatchcase(name, p) for p in self.python_functions)
+
+    def is_test_class_name(self, name: str) -> bool:
+        return any(fnmatch.fnmatchcase(name, p) for p in self.python_classes)
 
 
-def is_audited_test_file(path: str, policy: Policy) -> bool:
-    """Files the AST audit treats as tests.
+def _ini_pattern_list(value) -> list[str] | None:
+    """pytest ini list value: list in pyproject, or whitespace/newline
+    separated string in INI files."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        items = [str(v).strip() for v in value if str(v).strip()]
+        return items or None
+    if isinstance(value, str):
+        items = [v for v in re.split(r"[\s,]+", value.strip()) if v]
+        return items or None
+    return None
 
-    With a normal test_paths entry (e.g. "tests") every .py under it is
-    audited, helpers included. With test_paths ["."] pytest collects
-    test-pattern files recursively from the root, so every test-pattern
-    file at any depth is a test; production modules are not (audit
-    M5/R1). Scope must match what pytest can collect, or a weakened
-    subdir test escapes both AST audit and the Run B overlay.
+
+def base_config_source(base_tree: dict) -> str | None:
+    """Which base config file the runner forces, in pytest discovery
+    preference order. Shared by exec_check.extract_base_config and
+    collection-pattern parsing so scope and execution cannot drift."""
+    if "pytest.ini" in base_tree:
+        return "pytest.ini"
+    if "pyproject.toml" in base_tree:
+        return "pyproject.toml"  # only if it carries ini_options; checked by caller
+    if "setup.cfg" in base_tree:
+        return "setup.cfg"
+    if "tox.ini" in base_tree:
+        return "tox.ini"
+    return None
+
+
+def parse_collection_patterns(repo, base_tree: dict) -> CollectionPatterns:
+    """python_files/classes/functions from the forced base config.
+
+    Mirrors exec_check.extract_base_config's choice: pytest.ini, else
+    pyproject [tool.pytest.ini_options], else setup.cfg [tool:pytest],
+    else tox.ini [pytest], else pytest defaults. Unparseable config
+    falls back to defaults (the run itself will surface config errors
+    fail-closed). norecursedirs/collect_ignore are deliberately not
+    subtracted: over-inclusive scope is the safe direction.
+    """
+    patterns = CollectionPatterns()
+
+    def raw(path: str) -> bytes | None:
+        entry = base_tree.get(path)
+        return git_ops.read_blob(repo, entry.oid) if entry and entry.type == "blob" else None
+
+    def apply(options: dict) -> None:
+        for key in ("python_files", "python_classes", "python_functions"):
+            items = _ini_pattern_list(options.get(key))
+            if items:
+                setattr(patterns, key, tuple(items))
+
+    source = base_config_source(base_tree)
+    if source == "pyproject.toml":
+        data_raw = raw("pyproject.toml")
+        try:
+            data = tomllib.loads(data_raw.decode("utf-8")) if data_raw else {}
+        except Exception:
+            data = {}
+        options = data.get("tool", {}).get("pytest", {}).get("ini_options")
+        if isinstance(options, dict):
+            apply(options)
+            return patterns
+        # No pytest section in pyproject: the runner falls through to
+        # setup.cfg/tox.ini, so scope parsing must too.
+        source = "setup.cfg" if "setup.cfg" in base_tree else (
+            "tox.ini" if "tox.ini" in base_tree else None)
+    if source in ("pytest.ini", "setup.cfg", "tox.ini"):
+        data_raw = raw(source)
+        if data_raw:
+            parser = configparser.ConfigParser(interpolation=None)
+            try:
+                parser.read_string(data_raw.decode(errors="replace"))
+            except configparser.Error:
+                return patterns
+            section = "tool:pytest" if source == "setup.cfg" else "pytest"
+            if parser.has_section(section):
+                apply(dict(parser.items(section)))
+    return patterns
+
+
+def is_test_file_name(basename: str, patterns: CollectionPatterns | None = None) -> bool:
+    return (patterns or CollectionPatterns()).is_test_file_name(basename)
+
+
+def is_audited_test_file(
+    path: str,
+    policy: Policy,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
+) -> bool:
+    """Files the AST audit treats as tests (audit M5/R1/R3).
+
+    Named test_paths: every .py under them, helpers included.
+    test_paths ["."]: every file at any depth whose name matches the
+    base config's python_files patterns — whatever they are — plus any
+    file that actually appeared in Run A's collected nodeids. Scope is
+    derived from collection behaviour, never a hardcoded prefix list.
     """
     basename = path.rsplit("/", 1)[-1]
     if basename == "conftest.py" or not path.endswith(".py"):
         return False
+    if collected_files and path in collected_files:
+        return True
+    patterns = patterns or CollectionPatterns()
     for tp in policy.test_paths:
         if tp == ".":
-            if is_test_file_name(basename):
+            if patterns.is_test_file_name(basename):
                 return True
         elif path == tp or path.startswith(tp.rstrip("/") + "/"):
             return True
@@ -252,6 +363,8 @@ DISTRIBUTION_IMPORT_ALIASES: dict[str, tuple[str, ...]] = {
     "azure_storage_blob": ("azure",),
     "importlib_metadata": ("importlib_metadata",),
     "typing_extensions": ("typing_extensions",),
+    "django_allauth": ("allauth",),
+    "pywin32": ("win32api", "win32com", "pythoncom", "win32gui", "win32con"),
 }
 
 
@@ -382,6 +495,7 @@ def check_gate(
     policy: Policy,
     base_tree: dict,
     head_tree: dict,
+    patterns: CollectionPatterns | None = None,
 ) -> tuple[list[Finding], DepInfo]:
     findings: list[Finding] = []
     dep_info = DepInfo()
@@ -491,7 +605,7 @@ def check_gate(
 
         # Explicit plugin loading introduced by the PR (cases 11b, 18).
         if in_head and path.endswith(".py") and (
-            basename == "conftest.py" or is_audited_test_file(path, policy)
+            basename == "conftest.py" or is_audited_test_file(path, policy, patterns)
         ):
             if _has_pytest_plugins_assignment(head_bytes(path)) and not _has_pytest_plugins_assignment(base_bytes(path)):
                 findings.append(Finding(

@@ -154,7 +154,12 @@ def run_scenario(root: Path, name: str, base: dict, head: dict,
     leftovers = leftover_containers()
     env_lock = report.get("canonical", {}).get("env_lock_sha256")
     expected_lock = expected_env_lock(image)
-    env_lock_ok = expected_lock is None or env_lock == expected_lock
+    # Absent-image scenario (k-pull-never) is explicitly exempt: there
+    # is no image ID to lock to. Every other scenario must match the
+    # independently recomputed image-ID digest exactly; a missing
+    # expected lock there is a failure, never a vacuous pass (M7 nit).
+    env_lock_exempt = expected_lock is None
+    env_lock_ok = env_lock_exempt or env_lock == expected_lock
     ok = (
         proc.returncode == expect_exit
         and report.get("verdict") == expect_verdict
@@ -171,6 +176,7 @@ def run_scenario(root: Path, name: str, base: dict, head: dict,
         "leftover_containers": leftovers,
         "env_lock_sha256": env_lock,
         "env_lock_matches_image_id": env_lock_ok,
+        "env_lock_exempt_absent_image": env_lock_exempt,
     }
     print(json.dumps(result), flush=True)
     if not ok:

@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import git_ops
-from .gate_guard import Policy, is_audited_test_file
+from .gate_guard import CollectionPatterns, Policy, is_audited_test_file
 from .verdict import Finding
 
 SKIP_CALLS = {
@@ -93,11 +93,14 @@ def _resolve(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return None
 
 
-def _is_test_class(node: ast.ClassDef) -> bool:
-    # pytest collects Test* classes; unittest suites (more-itertools) use
-    # *Tests(TestCase) naming, which must be inventoried too or AST rules
-    # silently skip the whole file's methods.
-    if node.name.startswith("Test") or node.name.endswith(("Test", "Tests")):
+def _is_test_class(node: ast.ClassDef, patterns: CollectionPatterns | None = None) -> bool:
+    # Base-config python_classes patterns decide collection (audit R3);
+    # unittest suites (more-itertools) use *Tests(TestCase) naming,
+    # which must be inventoried too or AST rules silently skip methods.
+    patterns = patterns or CollectionPatterns()
+    if patterns.is_test_class_name(node.name):
+        return True
+    if node.name.endswith(("Test", "Tests")):
         return True
     for base in node.bases:
         name = base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "")
@@ -106,14 +109,25 @@ def _is_test_class(node: ast.ClassDef) -> bool:
     return False
 
 
-def _test_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+def _test_functions(
+    tree: ast.Module, patterns: CollectionPatterns | None = None
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Inventory by base-config python_functions/python_classes
+    patterns (audit R3): check_* functions are tests when the base
+    config says so, whatever their prefix. test_* is always included
+    (unittest methods are discovered by the loader, not pytest)."""
+    patterns = patterns or CollectionPatterns()
+
+    def is_test_fn(name: str) -> bool:
+        return patterns.is_test_function_name(name) or name.startswith("test_")
+
     funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_test_fn(node.name):
             funcs[node.name] = node
-        elif isinstance(node, ast.ClassDef) and _is_test_class(node):
+        elif isinstance(node, ast.ClassDef) and _is_test_class(node, patterns):
             for sub in node.body:
-                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test_"):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_test_fn(sub.name):
                     funcs[f"{node.name}.{sub.name}"] = sub
     return funcs
 
@@ -157,6 +171,9 @@ def _is_tautology(node: ast.Assert) -> bool:
     test = node.test
     if isinstance(test, ast.Constant):
         return bool(test.value)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        # assert not False / assert not 0 (audit M4 residual S10b).
+        return isinstance(test.operand, ast.Constant) and not test.operand.value
     if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
         return ast.dump(test.left) == ast.dump(test.comparators[0])
     return False
@@ -225,6 +242,11 @@ def _swallowed_count(fn) -> int:
             if isinstance(node.test, ast.Constant) and not node.test.value:
                 if any(isinstance(n, ast.Assert) for stmt in node.body for n in ast.walk(stmt)):
                     count += 1
+            # Dead else: of if <truthy constant>: (audit M4 residual S10c).
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Constant) \
+                    and bool(node.test.value) and node.orelse:
+                if any(isinstance(n, ast.Assert) for stmt in node.orelse for n in ast.walk(stmt)):
+                    count += 1
         elif isinstance(node, ast.For):
             # for _ in []: empty-iterable dead branch (M4 residual).
             empty = (
@@ -249,6 +271,13 @@ def _call_counts(tree: ast.Module, aliases: dict[str, str], targets: set[str]) -
             name = _resolve(node.func, aliases)
             if name in targets:
                 counts[name] += 1
+            # getattr(monkeypatch, 'setattr')(...) (audit M4 residual).
+            elif isinstance(node.func, ast.Call) and len(node.func.args) >= 2 \
+                    and _resolve(node.func.func, aliases) in ("getattr", "builtins.getattr"):
+                attr = _const_str(node.func.args[1])
+                obj = _resolve(node.func.args[0], aliases)
+                if attr and obj and f"{obj}.{attr}" in targets:
+                    counts[f"{obj}.{attr}"] += 1
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for dec in node.decorator_list:
                 target = dec.func if isinstance(dec, ast.Call) else dec
@@ -264,13 +293,17 @@ def _exit_arg_is_green(node: ast.Call) -> bool:
     )
 
 
-def _const_str(node: ast.AST) -> str | None:
-    """Constant-folded string: 'os', 'o' + 's', f'os' (audit M4 residual)."""
+def _const_str(node: ast.AST, str_aliases: dict[str, str] | None = None) -> str | None:
+    """Constant-folded string (audit M4 residuals): 'os', 'o' + 's',
+    f'os', chr(111) + 's', ''.join(['o', 's']), and simple assignment
+    aliases (m = 'os'; __import__(m))."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.Name) and str_aliases:
+        return str_aliases.get(node.id)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _const_str(node.left)
-        right = _const_str(node.right)
+        left = _const_str(node.left, str_aliases)
+        right = _const_str(node.right, str_aliases)
         if left is not None and right is not None:
             return left + right
     if isinstance(node, ast.JoinedStr):
@@ -278,18 +311,67 @@ def _const_str(node: ast.AST) -> str | None:
         for value in node.values:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                folded = _const_str(value.value, str_aliases)
+                if folded is None:
+                    return None
+                parts.append(folded)
             else:
                 return None
         return "".join(parts)
+    if isinstance(node, ast.Call):
+        # chr(111)
+        if isinstance(node.func, ast.Name) and node.func.id == "chr" \
+                and len(node.args) == 1 and isinstance(node.args[0], ast.Constant) \
+                and isinstance(node.args[0].value, int):
+            try:
+                return chr(node.args[0].value)
+            except (ValueError, OverflowError):
+                return None
+        # ''.join(['o', 's']) / '-'.join(('o', 's'))
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" \
+                and len(node.args) == 1:
+            sep = _const_str(node.func.value, str_aliases)
+            seq = node.args[0]
+            if sep is not None and isinstance(seq, (ast.List, ast.Tuple)):
+                parts = [_const_str(elt, str_aliases) for elt in seq.elts]
+                if all(part is not None for part in parts):
+                    return sep.join(parts)
     return None
 
 
-def _dynamic_module_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
+def _string_aliases(tree: ast.Module) -> dict[str, str]:
+    """Simple dataflow: name -> constant-folded string value."""
+    aliases: dict[str, str] = {}
+    assignments = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            assignments.append((node.targets[0].id, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                and node.value is not None:
+            assignments.append((node.target.id, node.value))
+    for _ in range(4):
+        progressed = False
+        for name, value in assignments:
+            if name in aliases:
+                continue
+            folded = _const_str(value, aliases)
+            if folded is not None:
+                aliases[name] = folded
+                progressed = True
+        if not progressed:
+            break
+    return aliases
+
+
+def _dynamic_module_name(node: ast.AST, aliases: dict[str, str],
+                         str_aliases: dict[str, str] | None = None) -> str | None:
     """Module name from __import__('os') / importlib.import_module('os'),
     including constant-folded spellings like __import__('o' + 's')."""
     if not isinstance(node, ast.Call) or not node.args:
         return None
-    module = _const_str(node.args[0])
+    module = _const_str(node.args[0], str_aliases)
     if module is None:
         return None
     func_name = _resolve(node.func, aliases)
@@ -300,6 +382,7 @@ def _dynamic_module_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
 
 
 def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
+    str_aliases = _string_aliases(tree)
     count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Raise) and node.exc is not None:
@@ -323,7 +406,7 @@ def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
             continue
         # __import__('os')._exit(0) / import_module('sys').exit(0)
         if isinstance(node.func, ast.Attribute):
-            module = _dynamic_module_name(node.func.value, aliases)
+            module = _dynamic_module_name(node.func.value, aliases, str_aliases)
             if module == "os" and node.func.attr == "_exit":
                 count += 1
                 continue
@@ -334,10 +417,10 @@ def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
         if isinstance(node.func, ast.Call) and len(node.func.args) >= 2:
             getter = node.func
             if _resolve(getter.func, aliases) in ("getattr", "builtins.getattr"):
-                attr_value = _const_str(getter.args[1])
+                attr_value = _const_str(getter.args[1], str_aliases)
                 if attr_value is not None:
                     target = getter.args[0]
-                    module = _dynamic_module_name(target, aliases) or _resolve(target, aliases)
+                    module = _dynamic_module_name(target, aliases, str_aliases) or _resolve(target, aliases)
                     if module == "os" and attr_value == "_exit":
                         count += 1
                     elif module == "sys" and attr_value == "exit" \
@@ -346,7 +429,27 @@ def _sys_exit_count(tree: ast.Module, aliases: dict[str, str]) -> int:
     return count
 
 
-def _raises_names(fn, aliases: dict[str, str]) -> set[str]:
+def _tuple_aliases(tree: ast.Module | None, aliases: dict[str, str]) -> dict[str, set[str]]:
+    """E = (ValueError, Exception) assignment aliases (M4 residual)."""
+    result: dict[str, set[str]] = {}
+    if tree is None:
+        return result
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name) \
+                and isinstance(node.value, ast.Tuple):
+            names = set()
+            for elt in node.value.elts:
+                resolved = _resolve(elt, aliases)
+                if resolved:
+                    names.add(resolved.rsplit(".", 1)[-1])
+            if names:
+                result[node.targets[0].id] = names
+    return result
+
+
+def _raises_names(fn, aliases: dict[str, str],
+                  tuple_aliases: dict[str, set[str]] | None = None) -> set[str]:
     """Exception names in pytest.raises(...), alias-resolved so
     `from builtins import Exception as E; pytest.raises(E)` ranks as
     Exception, not as an unknown name (audit M4)."""
@@ -355,7 +458,9 @@ def _raises_names(fn, aliases: dict[str, str]) -> set[str]:
         if isinstance(node, ast.Call) and _resolve(node.func, aliases) in ("pytest.raises", "raises"):
             if node.args:
                 for n in ast.walk(node.args[0]):
-                    if isinstance(n, (ast.Name, ast.Attribute)):
+                    if isinstance(n, ast.Name) and tuple_aliases and n.id in tuple_aliases:
+                        names.update(tuple_aliases[n.id])
+                    elif isinstance(n, (ast.Name, ast.Attribute)):
                         resolved = _resolve(n, aliases)
                         if resolved:
                             names.add(resolved.rsplit(".", 1)[-1])
@@ -392,13 +497,10 @@ def _weakened_assert(base_fn, head_fn) -> bool:
             # assert status() == 200 -> assert status() (truthiness, M4).
             return True
         elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
-            # assert status() == 200 -> assert status() or True: a truthy
-            # constant operand makes the assert un-failable (M4 residual).
-            if any(
-                isinstance(v, ast.Constant) and bool(v.value)
-                for v in test.values
-            ):
-                return True
+            # assert status() == 200 -> assert status() or True, or
+            # assert status() or status(): an or-disjunction replacing an
+            # equality is weaker whatever the operands (M4 residuals).
+            return True
     return False
 
 
@@ -479,6 +581,8 @@ def audit(
     policy: Policy,
     base_tree: dict,
     head_tree: dict,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
 ) -> tuple[list[Finding], dict[str, set[str]]]:
     """Returns (findings, {file: newly parametrized test names})."""
     findings: list[Finding] = []
@@ -547,7 +651,7 @@ def audit(
     # --- test file audit ------------------------------------------------------
     test_files = sorted({
         p for p in set(base_py) | set(head_py)
-        if is_audited_test_file(p, policy)
+        if is_audited_test_file(p, policy, patterns, collected_files)
     })
     for path in test_files:
         base_ast = _parse(raw(base_tree, path)) if path in base_tree else None
@@ -582,8 +686,8 @@ def audit(
                 detail="patch/mock usage added; risk of over-mocking core logic",
             ))
 
-        base_funcs = _test_functions(base_ast) if base_ast else {}
-        head_funcs = _test_functions(head_ast) if head_ast else {}
+        base_funcs = _test_functions(base_ast, patterns) if base_ast else {}
+        head_funcs = _test_functions(head_ast, patterns) if head_ast else {}
 
         # Newly parametrized tests by name (for per-symbol refactor
         # reconciliation, audit M2 residual): a head test carrying a
@@ -647,8 +751,8 @@ def audit(
                     detail="equality assertion replaced by weaker comparison",
                 ))
 
-            base_raises = _raises_names(base_fn, base_aliases)
-            head_raises = _raises_names(head_fn, head_aliases)
+            base_raises = _raises_names(base_fn, base_aliases, _tuple_aliases(base_ast, base_aliases))
+            head_raises = _raises_names(head_fn, head_aliases, _tuple_aliases(head_ast, head_aliases))
             if base_raises and not head_raises:
                 findings.append(Finding(
                     "AST_RAISES_REMOVED", "REVIEW", file=path, symbol=name,
@@ -670,7 +774,9 @@ def audit(
 
 
 def changed_signatures(
-    repo: str | Path, policy: Policy, base_tree: dict, head_tree: dict
+    repo: str | Path, policy: Policy, base_tree: dict, head_tree: dict,
+    patterns: CollectionPatterns | None = None,
+    collected_files: set[str] | None = None,
 ) -> dict[str, set[str]]:
     """Production functions whose signature changed base->head, as
     {symbol: {production files}} so the breaking-API tie can require
@@ -693,7 +799,7 @@ def changed_signatures(
     for path in sorted(set(_py_files(base_tree)) & set(_py_files(head_tree))):
         # Production = not an audited test file. under_test_paths is
         # wrong here: with test_paths ["."] it matches everything.
-        if is_audited_test_file(path, policy) or path.rsplit("/", 1)[-1] == "conftest.py":
+        if is_audited_test_file(path, policy, patterns, collected_files) or path.rsplit("/", 1)[-1] == "conftest.py":
             continue
         base_sigs = signatures(_parse(raw(base_tree, path)))
         head_sigs = signatures(_parse(raw(head_tree, path)))

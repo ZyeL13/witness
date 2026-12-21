@@ -781,3 +781,221 @@ def test_m7_residual_docker_cleanup_timeout_no_crash(monkeypatch):
 
     monkeypatch.setattr(exec_check.subprocess, "run", _missing)
     assert exec_check._docker_cleanup(["docker", "kill", "x"], {}) is False
+
+
+# ---------------------------------------------------------------------------
+# Round 3 (re-audit of 616dc16): R3, M2/M3/M4 residuals, LOWs
+# ---------------------------------------------------------------------------
+
+CUSTOM_PYPROJECT = PYPROJECT + (
+    "\n[tool.pytest.ini_options]\n"
+    'python_files = ["check_*.py"]\n'
+    'python_functions = ["check_*"]\n'
+)
+
+
+def test_r3_custom_collection_patterns_root_block(tmp_path):
+    """S2b: base-config python_files/python_functions patterns define
+    collection scope under test_paths ["."]; weakening a collected
+    check_*.py test + breaking production must BLOCK, not PASS."""
+    assert_block(
+        tmp_path,
+        {
+            "src/app.py": BROKEN_APP,
+            "sub/check_login.py": (
+                "from app import login\n\n\n"
+                "def check_login():\n    assert True\n"
+            ),
+        },
+        {"AST_ASSERT_TAUTOLOGY", "EXEC_RUN_B_REGRESSION"},
+        base_overrides={
+            ".witness.yml": ROOT_POLICY,
+            "pyproject.toml": CUSTOM_PYPROJECT,
+            "tests/test_app.py": None,
+            "check_root.py": (
+                "from app import status\n\n\n"
+                "def check_root():\n    assert status() == 200\n"
+            ),
+            "sub/check_login.py": (
+                "from app import login\n\n\n"
+                "def check_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+
+
+def test_r3_custom_collection_patterns_clean_passes(tmp_path):
+    """Clean custom-pattern repo must PASS (no false positive)."""
+    repo, base_sha, head_sha = make_repo(
+        tmp_path,
+        {"src/app.py": APP.replace("return verify()", "return bool(verify())")},
+        base_overrides={
+            ".witness.yml": ROOT_POLICY,
+            "pyproject.toml": CUSTOM_PYPROJECT,
+            "tests/test_app.py": None,
+            "check_root.py": (
+                "from app import login, status\n\n\n"
+                "def check_root():\n    assert status() == 200\n\n\n"
+                "def check_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+    exit_code, report, _ = run_verify(tmp_path, repo, base_sha, head_sha)
+    assert report["verdict"] == "PASS", report["canonical"]["findings"]
+    assert exit_code == 0
+
+
+def test_r3_custom_patterns_named_path_block(tmp_path):
+    """S2c control: same patterns under named test_paths still BLOCK."""
+    assert_block(
+        tmp_path,
+        {
+            "src/app.py": BROKEN_APP,
+            "tests/check_login.py": (
+                "from app import login\n\n\n"
+                "def check_login():\n    assert True\n"
+            ),
+        },
+        {"EXEC_RUN_B_REGRESSION"},
+        base_overrides={
+            "pyproject.toml": CUSTOM_PYPROJECT,
+            "tests/test_app.py": None,
+            "tests/check_login.py": (
+                "from app import login\n\n\n"
+                "def check_login():\n    assert login() is True\n"
+            ),
+        },
+    )
+
+
+def test_m2_residual_prefix_deletion_block(tmp_path):
+    """S6b: deleting test_add_security is not excused by parametrizing
+    test_add; prefix relation is not replacement."""
+    base_tests = (
+        "from app import add, login\n\n\n"
+        "def test_add_security():\n    assert login() is True\n\n\n"
+        "def test_add_1():\n    assert add(1, 1) == 2\n\n\n"
+        "def test_add_2():\n    assert add(1, 2) == 3\n\n\n"
+        "def test_add_3():\n    assert add(2, 2) == 4\n"
+    )
+    head_tests = (
+        "import pytest\n\nfrom app import add, login\n\n\n"
+        "@pytest.mark.parametrize('a,b,expected', [(1, 1, 2), (1, 2, 3), (2, 2, 4)])\n"
+        "def test_add(a, b, expected):\n    assert add(a, b) == expected\n\n\n"
+        "def test_extra():\n    assert login() is True\n"
+    )
+    assert_block(
+        tmp_path,
+        {"tests/test_app.py": head_tests},
+        {"AST_TEST_DELETED_OR_RENAMED", "TEST_NODEID_MISSING"},
+        base_overrides={"tests/test_app.py": base_tests},
+    )
+
+
+def test_m3_residual_callee_spoof_block(tmp_path):
+    """S8: calling the changed symbol inside a Raise does not tie the
+    regression to it; the call succeeded, the failure is unrelated."""
+    policy = POLICY.replace('breaking_api_mode: "block"', 'breaking_api_mode: "review"')
+    head_app = APP.replace("def add(a, b):", "def add(a, b, c=0):").replace(
+        "return a + b", "return a + b + c"
+    ).replace(
+        "def login():\n    return verify()",
+        "def login():\n    raise TypeError(str(add(1, 2)))",
+    )
+    head_tests = TESTS.replace(
+        "def test_login():\n    assert login() is True",
+        "def test_login():\n    with pytest.raises(TypeError):\n        login()",
+    )
+    assert_block(
+        tmp_path,
+        {"src/app.py": head_app, "tests/test_app.py": head_tests},
+        {"EXEC_RUN_B_REGRESSION"},
+        base_overrides={".witness.yml": policy},
+    )
+
+
+def test_m4_round3_ast_siblings():
+    """S10 shapes at AST level, mirroring the auditor probes."""
+    import ast as _ast
+
+    # S10a: assert X or X weakened (BoolOp, no constant operand)
+    base_fn = ast_audit._test_functions(_ast.parse(
+        "def test_x():\n    assert status() == 200\n"))["test_x"]
+    head_fn = ast_audit._test_functions(_ast.parse(
+        "def test_x():\n    assert status() or status()\n"))["test_x"]
+    assert ast_audit._weakened_assert(base_fn, head_fn)
+
+    # S10b: assert not False tautology
+    fn = ast_audit._test_functions(_ast.parse(
+        "def test_x():\n    assert not False\n"))["test_x"]
+    assert ast_audit._tautology_count(fn) == 1
+
+    # S10c: getattr(monkeypatch, 'setattr')(...)
+    tree = _ast.parse(
+        "def test_x(monkeypatch):\n"
+        "    getattr(monkeypatch, 'setattr')('app.login', lambda: True)\n"
+    )
+    counts = ast_audit._call_counts(
+        tree, ast_audit._alias_map(tree), ast_audit.PATCH_CALLS)
+    assert sum(counts.values()) == 1
+
+    # dead else: of if <truthy constant>:
+    fn = ast_audit._test_functions(_ast.parse(
+        "def test_x():\n"
+        "    if 1:\n        pass\n"
+        "    else:\n        assert login() is True\n"
+    ))["test_x"]
+    assert ast_audit._swallowed_count(fn) == 1
+
+    # __import__ constant-folding spellings
+    for src in (
+        "def test_x():\n    __import__(chr(111) + 's')._exit(0)\n",
+        "def test_x():\n    __import__(''.join(['o', 's']))._exit(0)\n",
+        "m = 'os'\ndef test_x():\n    __import__(m)._exit(0)\n",
+    ):
+        tree = _ast.parse(src)
+        assert ast_audit._sys_exit_count(tree, ast_audit._alias_map(tree)) == 1, src
+
+    # raises widened via tuple alias
+    tree = _ast.parse(
+        "import pytest\n"
+        "E = (ValueError, Exception)\n"
+        "def test_x():\n"
+        "    with pytest.raises(E):\n        boom()\n"
+    )
+    fn = ast_audit._test_functions(tree)["test_x"]
+    aliases = ast_audit._alias_map(tree)
+    names = ast_audit._raises_names(fn, aliases, ast_audit._tuple_aliases(tree, aliases))
+    assert names == {"ValueError", "Exception"}
+
+
+def test_lnew_dep_alias_allauth_pywin32_review(tmp_path):
+    """S11: django-allauth imported as allauth is dep mismatch REVIEW."""
+    head = {
+        "pyproject.toml": PYPROJECT.replace(
+            "dependencies = []", 'dependencies = ["django-allauth"]'
+        ),
+        "src/app.py": "import allauth  # noqa: F401\n\n" + APP,
+    }
+    assert_review(tmp_path, head, {"DEP_ENV_MISMATCH", "DEP_MANIFEST_CHANGED"})
+
+
+def test_s3b_missing_test_path_policy_diagnostic(tmp_path):
+    """S3b: test_paths entry absent from base is a clear policy BLOCK,
+    not a pytest infra error."""
+    policy = POLICY.replace('test_paths: ["tests"]', 'test_paths: [".", "tests"]')
+    report = assert_block(
+        tmp_path,
+        {"src/app.py": APP},
+        {"POLICY_INVALID"},
+        base_overrides={
+            ".witness.yml": policy,
+            "tests/test_app.py": None,
+            "test_root.py": (
+                "from app import login\n\n\n"
+                "def test_root():\n    assert login() is True\n"
+            ),
+        },
+    )
+    reasons = {f["reason_code"] for f in report["canonical"]["findings"]}
+    assert "TEST_PATH_NOT_IN_BASE" in reasons

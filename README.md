@@ -89,16 +89,32 @@ Notable semantics:
   re-run. WITNESS never auto-installs from the network.
 - A verified parametrize refactor (Run B clean, Run C passed >= Run A
   passed, no new skipped/xfailed) is REVIEW, not BLOCK. The downgrade is
-  scoped per file: only deletions in files where parametrize was added
-  are excused.
+  scoped per symbol: only deletions whose name relates to the new
+  parametrized test by numeric/case suffix (test_add_1..3 -> test_add)
+  in the same file are excused; test_add_security is not.
 - `breaking_api_mode: "review"` downgrades a suspected breaking-API Run B
   regression to REVIEW only when every regressed nodeid's failure
   references a symbol whose signature changed; in `block` mode it stays
   BLOCK with `reason_code: API_BREAK_SUSPECTED`.
 - Unknown policy keys (including inside `sandbox:`) fail closed instead
-  of silently reverting to defaults. An empty baseline (Run A collects
-  zero tests) is BLOCK, never PASS. Run B is compared by nodeid
+  of silently reverting to defaults. An empty-evidence baseline (Run A
+  collects zero tests, or zero tests pass) is BLOCK, never PASS.
+  `test_paths` entries missing from the base tree are a policy
+  diagnostic BLOCK, not an infra error. Run B is compared by nodeid
   identity: every base-passed nodeid must be present and passed there.
+- Test-file scope is derived from collection behaviour, not filename
+  prefixes: the base config's `python_files` / `python_classes` /
+  `python_functions` patterns (pytest.ini, pyproject
+  `[tool.pytest.ini_options]`, setup.cfg, or tox.ini, whichever the
+  runner forces) unioned with files from Run A's collected nodeids
+  drive both the Run B overlay and the AST audit, under named
+  `test_paths` and `test_paths: ["."]` alike. `norecursedirs` /
+  `collect_ignore` are not subtracted (over-inclusive scope is the
+  safe direction); collection hooks that invent nodeids for files
+  matching no pattern are covered for base files via Run A nodeids,
+  but a head-only file collected solely through a head conftest hook
+  is outside pattern scope (the conftest change itself blocks as a
+  protected path).
 - Head-added modules shadowing stdlib or installed modules (including
   the pytest ecosystem: `pytest`, `pluggy`, `_pytest`, ...) are flagged
   `AST_SHADOW_MODULE`. The runner imports pytest before any repo path is
@@ -114,6 +130,25 @@ branch, may post status) is separated from the sandbox executor (no
 secrets, no write token, no network). Never run untrusted PR code in a
 `pull_request_target` job that holds secrets or a write token;
 `contents: read` alone is not a sandbox.
+
+## Dogfooding and CI
+
+This repo gates itself: `.witness.yml` in the base commit defines the
+policy for its own tests, and `.github/workflows/ci.yml` runs, on push
+and pull request:
+
+- the full test suite on Python 3.11 and 3.12;
+- a clean-room build of `docker/Dockerfile` (Docker Hub is reachable
+  from GitHub runners, unlike the VPS used for the first Docker
+  verification) followed by the 12 docker sandbox scenarios in
+  `real-repo-tests/docker_verify.py`;
+- on pull requests only, the self-gate: `witness verify --sandbox
+  docker` with base = PR base SHA and head = PR head SHA, failing the
+  check on any non-zero exit (BLOCK or REVIEW). `pull_request`
+  trigger only, `contents: read`, no secrets; PR code executes inside
+  the sandbox container. The first PR that introduces `.witness.yml`
+  cannot pass its own gate (policy must exist in base) — that is the
+  fail-closed design working as intended.
 
 ## Known limitations, false positives, false negatives
 
@@ -138,13 +173,17 @@ Honest limits of v0.1 — read before trusting a PASS:
   watchdog kill, memory-limit kill, uid 65534 + `CapEff=0` +
   `NoNewPrivs=1` asserted from inside, `--pull=never` with an absent
   image failing closed, and `env_lock_sha256` asserted equal to the
-  independently recomputed image-ID digest in every scenario.
+  independently recomputed image-ID digest in every scenario except
+  the absent-image one, which is explicitly exempt (no image ID
+  exists to lock to).
   Evidence: `real-repo-tests/DOCKER-VERIFICATION.md`, reproducible via
   `real-repo-tests/docker_verify.py`. Caveat: that host could not reach
   Docker Hub, so the runner image was built from a Python 3.12 image
   already present plus pinned pytest/PyYAML instead of
-  `python:3.12-slim` (`docker/Dockerfile`); the clean-room base rebuild
-  is untested there.
+  `python:3.12-slim` (`docker/Dockerfile`). The CI docker job rebuilds
+  the image clean-room from `docker/Dockerfile` on a GitHub runner and
+  re-runs the same scenarios; see the Actions tab for the current
+  status of that evidence.
 - **False positives:** any change to a protected path blocks, including
   legitimate `conftest.py` fixture additions and CI workflow edits — those
   need a maintainer to land them via the base branch first. Legitimate new

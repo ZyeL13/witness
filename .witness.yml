@@ -1,0 +1,29 @@
+# WITNESS dogfooding policy: this repo gates its own PRs.
+# Read from the base commit only; a PR cannot loosen its own gate.
+schema_version: 1
+test_paths: ["tests"]
+python_paths: ["."]
+protected_paths:
+  - ".witness.yml"
+  - ".github/workflows/**"
+  - "pytest.ini"
+  - "pyproject.toml"
+  - "setup.cfg"
+  - "tox.ini"
+  - "conftest.py"
+  - "**/conftest.py"
+  - ".witness/**"
+  - "docker/Dockerfile"
+forbidden_files:
+  - "**/sitecustomize.py"
+  - "**/usercustomize.py"
+allowed_plugins: []
+breaking_api_mode: "block"
+allow_dep_mismatch_review: true
+sandbox:
+  # The suite itself spawns verify pipelines; a full run takes minutes.
+  timeout_sec: 900
+  memory_mb: 2048
+  cpus: "2.0"
+  pids_limit: 512
+  tmpfs_mb: 256

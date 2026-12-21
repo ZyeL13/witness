@@ -165,13 +165,14 @@ def _reconcile(
     api_types = {"TypeError", "ImportError", "AttributeError"}
 
     def _nodeid_api_explained(nodeid: str) -> bool:
-        # Frame evidence only (audit M3 residual): the exception message
-        # is head-controlled text and proves nothing. A regression is
-        # explained when a traceback frame either executes inside the
-        # changed symbol in the production file where its signature
-        # changed, or calls/accesses that symbol on the failing line
-        # (the genuine missing-argument TypeError shape, where the frame
-        # is the call site).
+        # Frame evidence only (audit M3 residuals): the exception
+        # message is head-controlled text and proves nothing. A
+        # regression is explained when a traceback frame either
+        # executes inside the changed symbol in the production file
+        # where its signature changed, or makes a top-level call to
+        # that symbol on the failing line (the genuine
+        # missing-argument TypeError shape, where the frame is the
+        # call site). A call nested in a Raise does not tie.
         types = set(b.outcome_error_types.get(nodeid, []))
         frames = b.failure_frames.get(nodeid, [])
         if not types & api_types:
@@ -192,7 +193,12 @@ def _reconcile(
                     for f in files
                 ):
                     return True
-                if symbol in (frame.get("callees") or []):
+                # Only a top-level call on the failing line ties: a
+                # call nested inside a Raise/other call succeeded on
+                # the way to an unrelated failure (audit M3 residual,
+                # probe S8). Old metas without top_callees never tie
+                # via this branch (fail-closed).
+                if symbol in (frame.get("top_callees") or []):
                     return True
         return False
 
@@ -322,27 +328,73 @@ def verify(
         ))
         return finish()
 
+    # test_paths must exist in base; a missing entry is a policy
+    # diagnostic, not a pytest infra error (audit LOW, probe S3b).
+    missing_test_paths = [
+        tp for tp in policy.test_paths
+        if tp != "." and not any(
+            p == tp or p.startswith(tp.rstrip("/") + "/") for p in base_tree
+        )
+    ]
+    if missing_test_paths:
+        findings.append(Finding(
+            "POLICY_INVALID", "BLOCK", file=".witness.yml",
+            reason_code="TEST_PATH_NOT_IN_BASE",
+            detail="test_paths not present in base commit: "
+                   + ", ".join(missing_test_paths)
+                   + "; fix the policy in base or add the path there first",
+        ))
+        return finish()
+
+    # Collection scope derived from base config patterns (audit R3),
+    # unioned below with files from Run A's actual collected nodeids.
+    patterns = gate_guard.parse_collection_patterns(repo_path, base_tree)
     gate_findings, dep_info = gate_guard.check_gate(
-        repo_path, base_sha, head_sha, policy, base_tree, head_tree
+        repo_path, base_sha, head_sha, policy, base_tree, head_tree,
+        patterns=patterns,
     )
-    ast_findings, parametrize_files = ast_audit.audit(repo_path, policy, base_tree, head_tree)
-    signature_changes = ast_audit.changed_signatures(repo_path, policy, base_tree, head_tree)
     findings.extend(gate_findings)
-    findings.extend(ast_findings)
 
     work_root = Path(tempfile.mkdtemp(prefix="witness-"))
+    parametrize_files: dict[str, set[str]] = {}
+    signature_changes: dict[str, set[str]] = {}
     try:
         cfg_file = exec_check.extract_base_config(repo_path, base_tree, work_root / "cfg")
-        for name in ("A", "B", "C"):
-            runs[name] = exec_check.run_once(
-                run=name, repo=repo_path, policy=policy,
-                base_tree=base_tree, head_tree=head_tree,
-                work_root=work_root, cfg_file=cfg_file,
-                sandbox=sandbox, image=image,
-            )
-            if runs[name].infra_error:
-                infra_error = True
-                break  # fail-closed; remaining runs stay not_run
+        # Run A first: its collected nodeids are ground truth for what
+        # pytest collects under base policy + base config, and complete
+        # the overlay/AST scope for runs B and the static audit.
+        runs["A"] = exec_check.run_once(
+            run="A", repo=repo_path, policy=policy,
+            base_tree=base_tree, head_tree=head_tree,
+            work_root=work_root, cfg_file=cfg_file,
+            sandbox=sandbox, image=image, patterns=patterns,
+        )
+        collected_files = {
+            nodeid.split("::", 1)[0] for nodeid in runs["A"].collected
+        }
+        ast_findings, parametrize_files = ast_audit.audit(
+            repo_path, policy, base_tree, head_tree,
+            patterns=patterns, collected_files=collected_files,
+        )
+        signature_changes = ast_audit.changed_signatures(
+            repo_path, policy, base_tree, head_tree,
+            patterns=patterns, collected_files=collected_files,
+        )
+        findings.extend(ast_findings)
+        if runs["A"].infra_error:
+            infra_error = True  # fail-closed; B/C stay not_run
+        else:
+            for name in ("B", "C"):
+                runs[name] = exec_check.run_once(
+                    run=name, repo=repo_path, policy=policy,
+                    base_tree=base_tree, head_tree=head_tree,
+                    work_root=work_root, cfg_file=cfg_file,
+                    sandbox=sandbox, image=image, patterns=patterns,
+                    collected_files=collected_files,
+                )
+                if runs[name].infra_error:
+                    infra_error = True
+                    break  # fail-closed; remaining runs stay not_run
     finally:
         for snapshot in work_root.glob("snapshot-*"):
             git_ops.restore_writable(snapshot)

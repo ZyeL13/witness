@@ -53,6 +53,7 @@ def _extract_frames(longrepr) -> list[dict]:  # noqa: ANN001
             continue
         function = None
         callees: set[str] = set()
+        top_callees: set[str] = set()
         for raw_line in getattr(entry, "lines", []) or []:
             line = raw_line.strip()
             if line.startswith(">"):
@@ -66,6 +67,24 @@ def _extract_frames(longrepr) -> list[dict]:  # noqa: ANN001
                 tree = _ast.parse(line)
             except SyntaxError:
                 continue
+            # Top-level callees: calls not nested inside another call or
+            # a Raise. assert add(1, 2) == 3 ties to `add`; the spoof
+            # raise TypeError(str(add(1, 2))) does not, because the call
+            # succeeded on the way to an unrelated raise (M3 residual).
+            def _collect_top(node, nested=False):
+                if isinstance(node, _ast.Call):
+                    if not nested:
+                        func = node.func
+                        if isinstance(func, _ast.Name):
+                            top_callees.add(func.id)
+                        elif isinstance(func, _ast.Attribute):
+                            top_callees.add(func.attr)
+                    nested = True
+                elif isinstance(node, _ast.Raise):
+                    nested = True
+                for child in _ast.iter_child_nodes(node):
+                    _collect_top(child, nested)
+            _collect_top(tree)
             for node in _ast.walk(tree):
                 if isinstance(node, _ast.Call):
                     func = node.func
@@ -80,6 +99,7 @@ def _extract_frames(longrepr) -> list[dict]:  # noqa: ANN001
             "lineno": int(getattr(loc, "lineno", 0) or 0),
             "function": function,
             "callees": sorted(callees),
+            "top_callees": sorted(top_callees),
         })
     return frames
 
