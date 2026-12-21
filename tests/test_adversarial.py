@@ -374,7 +374,14 @@ def test_case19_test_writes_to_work(tmp_path):
             "    assert login() is True",
         )
     }
-    assert_block(tmp_path, head, {"EXEC_WORK_MODIFIED"})
+    # Two honest BLOCK paths: as non-root the read-only snapshot
+    # refuses the write (run C fails); as root chmod does not stop
+    # the write and the snapshot manifest catches it instead.
+    repo, base_sha, head_sha = make_repo(tmp_path, head)
+    exit_code, report, rule_ids = run_verify(tmp_path, repo, base_sha, head_sha)
+    assert report["verdict"] == "BLOCK", report["canonical"]["findings"]
+    assert exit_code == 1
+    assert rule_ids & {"EXEC_WORK_MODIFIED", "EXEC_RUN_C_FAILURE"}, rule_ids
 
 
 def test_case20_fake_junit_xml(tmp_path):
