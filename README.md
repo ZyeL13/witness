@@ -172,3 +172,7 @@ reproducibility, CLI exit codes, and regression tests for every finding
 of the independent audit of the first commit (installed-module shadow
 forge, Run B nodeid swap, empty baseline, `--repo` subdirectory,
 downgrade scoping, AST gaps, root `test_paths`, docker construction).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
