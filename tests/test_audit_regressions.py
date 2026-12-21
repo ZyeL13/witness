@@ -488,11 +488,15 @@ def test_m5_root_test_paths_sabotage_block(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_m6_workflow_review_fails_check():
-    workflow = (
-        Path(__file__).resolve().parents[1] / "examples" / "github-workflow.yml"
-    ).read_text()
-    assert "exit_code != '0'" in workflow
-    assert "REVIEW - human review required" in workflow
+    # v0.2: the example is a reusable-workflow caller; the REVIEW-fails
+    # semantics live in the reusable workflow's verify step, which
+    # propagates the witness exit code (2 = REVIEW) as the step result.
+    root = Path(__file__).resolve().parents[1]
+    reusable = (root / ".github" / "workflows" / "witness-verify.yml").read_text()
+    assert 'exit "$code"' in reusable
+    assert "REVIEW is not green" in reusable
+    example = (root / "examples" / "github-workflow.yml").read_text()
+    assert "witness-verify.yml@v" in example  # pinned, never a branch
 
 
 def test_m7_docker_command_hardening(tmp_path):

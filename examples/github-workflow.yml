@@ -1,105 +1,38 @@
-# Example: WITNESS in GitHub Actions.
+# Example: WITNESS in GitHub Actions via the reusable workflow.
+# Copy this file to .github/workflows/witness.yml in your repo, add a
+# .witness.yml policy and a docker/Dockerfile (locked environment:
+# Python + pytest + your base dependencies, pinned) to your base
+# branch, and make the check required in branch protection.
 #
 # Trust boundary (spec section 2):
-# - The executor job runs untrusted PR code ONLY inside the WITNESS docker
-#   sandbox: no secrets, no write token, no network inside the container.
-# - The orchestrator job (trusted code from the default branch) only reads
-#   the report artifact and posts status. It never checks out or executes
-#   PR code.
-# - NEVER run this on pull_request_target with secrets/write token in the
-#   same job that executes PR code. `contents: read` alone is not a sandbox.
+# - pull_request_target: this workflow definition comes from the base
+#   branch, so a PR cannot edit or delete its own gate.
+# - The reusable workflow is PINNED to a reviewed tag below. It is
+#   trusted code in your repo context; never reference it by branch.
+#   Pin to a full commit SHA for the strictest posture.
+# - The verifier installs from PyPI at an exact version, never from
+#   the PR. Head code executes only inside the docker sandbox
+#   (no network, no secrets, read-only). contents: read only.
+# - Public repos: GitHub blocks pull_request_target by default since
+#   2026-12-02 (startup_failure). Configure a scoped repository
+#   Actions policy allowing the event for this workflow file only;
+#   README "GitHub Actions" has the exact API call.
+# - A manual two-job model (sandbox executor + trusted orchestrator
+#   reading the report artifact) is documented in the README for
+#   repos that cannot use reusable workflows.
 
 name: witness
 
 on:
-  pull_request:
+  pull_request_target:
 
 permissions:
   contents: read
 
 jobs:
-  # Sandbox executor: untrusted code, least privilege.
-  witness-executor:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Check out PR head (code is untrusted; only read by git)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install WITNESS (pin to a reviewed release in real use)
-        run: pip install "git+https://github.com/example/witness@v0.1.0"
-
-      # The sandbox image is the locked environment: Python + pytest +
-      # the base branch's dependencies, built by maintainers from base.
-      # It must never be built from PR-controlled files in this job.
-      - name: Pull locked sandbox image
-        run: docker pull ghcr.io/example/witness-runner:latest
-
-      - name: Run WITNESS verify (docker sandbox)
-        id: witness
-        run: |
-          set +e
-          witness verify \
-            --repo . \
-            --base "${{ github.event.pull_request.base.sha }}" \
-            --head "${{ github.event.pull_request.head.sha }}" \
-            --out "$RUNNER_TEMP/witness-report.json" \
-            --sandbox docker \
-            --image ghcr.io/example/witness-runner:latest
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
-        # Exit 0 PASS / 1 BLOCK / 2 REVIEW. The report is uploaded either
-        # way. REVIEW is NOT green: it stops the check pending human
-        # review (spec section 1), it never merges on its own.
-
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: witness-report
-          path: ${{ runner.temp }}/witness-report.json
-
-      - name: Fail the check on BLOCK or REVIEW
-        if: steps.witness.outputs.exit_code != '0'
-        run: |
-          if [ "${{ steps.witness.outputs.exit_code }}" = "2" ]; then
-            echo "WITNESS verdict: REVIEW - human review required before merge (see witness-report artifact)"
-          else
-            echo "WITNESS verdict: BLOCK (see witness-report artifact)"
-          fi
-          exit 1
-
-  # Orchestrator: trusted, default-branch code only. Reads the report
-  # artifact and posts a status/comment. No PR checkout, no PR execution.
-  witness-orchestrator:
-    needs: witness-executor
-    if: always()
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - name: Download report
-        uses: actions/download-artifact@v4
-        with:
-          name: witness-report
-          path: report
-
-      - name: Summarize verdict
-        run: |
-          python3 - <<'PY'
-          import json, pathlib
-          report = json.loads(pathlib.Path("report/witness-report.json").read_text())
-          print(f"WITNESS verdict: {report['verdict']} (exit {report['exit_code']})")
-          for f in report["canonical"]["findings"]:
-              print(f"[{f['severity']}] {f['rule_id']} {f['file']}: {f['detail']}")
-          print(f"digest: {report['report_digest_sha256']}")
-          PY
+  witness:
+    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.2.0
+    with:
+      witness-version: "0.2.0"
+      # sandbox-image: ghcr.io/you/witness-runner@sha256:...  # or omit
+      # to build docker/Dockerfile from the base checkout

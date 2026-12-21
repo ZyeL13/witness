@@ -35,7 +35,7 @@ by the `base` commit.
 ## Usage
 
 ```bash
-pip install .            # runtime deps: stdlib + PyYAML
+pip install witness-gate   # runtime deps: stdlib + PyYAML
 witness verify --repo . --base <base_sha_or_ref> --head <head_sha_or_ref> \
   --out /external/path/report.json [--sandbox docker|none-dev-only] \
   [--image witness-runner:latest]
@@ -125,11 +125,87 @@ Notable semantics:
 
 ## GitHub Actions
 
-See `examples/github-workflow.yml`. The orchestrator (trusted, default
-branch, may post status) is separated from the sandbox executor (no
-secrets, no write token, no network). Never run untrusted PR code in a
-`pull_request_target` job that holds secrets or a write token;
-`contents: read` alone is not a sandbox.
+Adopt via the reusable workflow. Prerequisites in your base branch: a
+`.witness.yml` policy (quickstart below) and either a
+`docker/Dockerfile` defining the locked environment (Python + pytest +
+your base dependencies, pinned) or a prebuilt sandbox image passed as
+`sandbox-image` (pin by digest). Then add this caller as
+`.github/workflows/witness.yml` (full copy in
+`examples/github-workflow.yml`) and make the check required in branch
+protection:
+
+```yaml
+name: witness
+on:
+  pull_request_target:
+permissions:
+  contents: read
+jobs:
+  witness:
+    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.2.0
+    with:
+      witness-version: "0.2.0"
+```
+
+Trust model: `pull_request_target` takes the caller definition from
+the base branch, so a PR cannot edit its own gate. The reusable
+workflow is **trusted code in your repo context — pin it to a reviewed
+tag or full commit SHA, never a branch**. Inside, the verifier
+installs from PyPI at the exact `witness-version`, never from the PR;
+the head checkout is data only and head code executes solely inside
+the docker sandbox; `contents: read`, no secrets. Never run untrusted
+PR code in a `pull_request_target` job that holds secrets or a write
+token; `contents: read` alone is not a sandbox.
+
+Public repos: since 2026-12-02 GitHub blocks `pull_request_target` by
+default (`startup_failure` before any job, fail-closed). Allow it for
+the caller file only via a scoped repository Actions policy
+(Settings → Actions → Policies, or):
+
+```bash
+gh api -X POST repos/{owner}/{repo}/actions/policies --input - <<'JSON'
+{"name": "WITNESS: allow pull_request_target",
+ "enforcement": "active",
+ "conditions": {"workflow_path": {"include": [".github/workflows/witness.yml"], "exclude": []}},
+ "rules": [{"type": "restrict_action_events",
+            "parameters": {"allowed_events": ["pull_request_target"]}}]}
+JSON
+```
+
+Quickstart `.witness.yml` (policy is read from the base commit only):
+
+```yaml
+schema_version: 1
+test_paths: ["tests"]
+python_paths: ["."]
+protected_paths:
+  - ".witness.yml"
+  - ".github/workflows/**"
+  - "conftest.py"
+  - "**/conftest.py"
+  - "docker/Dockerfile"
+breaking_api_mode: "block"
+sandbox:
+  timeout_sec: 600
+  memory_mb: 2048
+  cpus: "2.0"
+  pids_limit: 512
+  tmpfs_mb: 256
+```
+
+Manual model: repos that cannot use reusable workflows can run the
+same pipeline in two jobs — a sandbox executor (least privilege,
+installs the pinned `witness-gate` from PyPI, runs `witness verify
+--sandbox docker`, uploads the report, fails on any non-zero exit) and
+a trusted orchestrator on the default branch that only reads the
+report artifact and posts status, never checking out PR code. This
+repo's own `.github/workflows/witness-self-gate.yml` is a working
+reference for the executor half.
+
+Versioning: the reusable workflow ref and `witness-version` move
+together per release; bump both deliberately after reviewing the
+release notes. PyPI releases are published from version tags via
+Trusted Publishing (OIDC, no API token).
 
 ## Dogfooding and CI
 

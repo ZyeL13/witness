@@ -1,0 +1,7 @@
+# sdist contents beyond the package itself: docs and adoption material.
+# real-repo-tests/ (evidence reports) and .github/ stay in git only.
+include README.md LICENSE WITNESS_V0.1_ENGINEERING_SPEC.md pyproject.toml
+recursive-include examples *.yml
+recursive-include docker Dockerfile
+global-exclude *.py[cod]
+prune real-repo-tests

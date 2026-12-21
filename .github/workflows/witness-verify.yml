@@ -1,0 +1,161 @@
+# WITNESS reusable workflow: gate a pull request against its base contract.
+#
+# Caller contract (see README "GitHub Actions" for the 10-line caller):
+# - Call this from a `pull_request_target` workflow in the caller repo, so
+#   the caller's workflow definition also comes from the base branch.
+# - PIN this workflow to a reviewed tag or full commit SHA in `uses:`.
+#   A reusable workflow is trusted code executing in your repo context;
+#   an unpinned ref (branch) means whoever controls that ref controls
+#   your gate. Never reference it by branch.
+# - Public repos: GitHub blocks `pull_request_target` by default since
+#   2026-12-02. Configure a scoped repository Actions policy allowing the
+#   event for the caller workflow file only (README has the exact API
+#   call); without it the run ends in `startup_failure` (fail-closed).
+#
+# Trust boundary (spec section 2, audit finding C1):
+# - The verifier is installed from PyPI at an exact pinned version
+#   (`witness-gate==<witness-version>`), never from the PR head tree:
+#   no `pip install` of head code, no head build-backend.
+# - Base SHA checkout (trusted/) supplies the policy and, when no
+#   sandbox image is given, the Dockerfile for the locked environment.
+#   Head checkout (pr/) is data only; its commit objects are fetched
+#   into the trusted repo and head code executes solely inside the
+#   WITNESS docker sandbox (no network, no secrets, read-only).
+# - contents: read only, persist-credentials: false, no secrets.
+#   Never add a step that executes files from pr/ on the runner.
+
+name: witness verify
+
+on:
+  workflow_call:
+    inputs:
+      witness-version:
+        description: "Exact witness-gate version to install from PyPI (pinned, never a range)"
+        type: string
+        default: "0.2.0"
+      sandbox-image:
+        description: "Locked sandbox image (pin by digest). Empty: build trusted/docker/Dockerfile from the base checkout."
+        type: string
+        default: ""
+      python-version:
+        description: "Python version for the verifier process"
+        type: string
+        default: "3.12"
+      base-sha:
+        description: "Base commit SHA (default: pull_request.base.sha)"
+        type: string
+        default: ""
+      head-sha:
+        description: "Head commit SHA (default: pull_request.head.sha)"
+        type: string
+        default: ""
+      report-artifact-name:
+        description: "Name of the uploaded report artifact"
+        type: string
+        default: "witness-report"
+    outputs:
+      exit-code:
+        description: "WITNESS exit code: 0 PASS, 1 BLOCK, 2 REVIEW"
+        value: ${{ jobs.verify.outputs.exit-code }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: witness verify (docker, verifier pinned from PyPI)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      exit-code: ${{ steps.witness.outputs.exit_code }}
+    steps:
+      - name: Resolve base/head SHAs
+        id: shas
+        env:
+          INPUT_BASE_SHA: ${{ inputs.base-sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head-sha }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base="${INPUT_BASE_SHA:-$EVENT_BASE_SHA}"
+          head="${INPUT_HEAD_SHA:-$EVENT_HEAD_SHA}"
+          if [ -z "$base" ] || [ -z "$head" ]; then
+            echo "base/head SHA unresolved: call from pull_request_target or pass base-sha/head-sha inputs" >&2
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Check out base SHA (trusted policy + image sources)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.shas.outputs.base }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out PR head SHA (data only, never executed here)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.shas.outputs.head }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch head commit objects into the trusted repo
+        env:
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          git -C trusted fetch --no-tags ../pr "$HEAD_SHA"
+          git -C trusted cat-file -e "$HEAD_SHA^{commit}"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install WITNESS verifier from PyPI (exact version pin)
+        env:
+          WITNESS_VERSION: ${{ inputs.witness-version }}
+        run: pip install --no-cache-dir "witness-gate==$WITNESS_VERSION"
+
+      - name: Prepare locked sandbox image
+        env:
+          SANDBOX_IMAGE: ${{ inputs.sandbox-image }}
+        run: |
+          if [ -n "$SANDBOX_IMAGE" ]; then
+            docker pull "$SANDBOX_IMAGE"
+            echo "IMAGE=$SANDBOX_IMAGE" >> "$GITHUB_ENV"
+          elif [ -f trusted/docker/Dockerfile ]; then
+            docker build -t witness-runner:latest -f trusted/docker/Dockerfile trusted
+            echo "IMAGE=witness-runner:latest" >> "$GITHUB_ENV"
+          else
+            echo "no sandbox-image input and no docker/Dockerfile in base checkout:" >&2
+            echo "the locked environment must come from base, never from the PR" >&2
+            exit 1
+          fi
+
+      - name: Verify PR head against PR base contract
+        id: witness
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          set +e
+          witness verify --repo trusted \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --out "$RUNNER_TEMP/witness-report.json" --sandbox docker \
+            --image "$IMAGE"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          # Exit 0 PASS / 1 BLOCK / 2 REVIEW. REVIEW is not green: it
+          # stops the check pending human review, never merges alone.
+          exit "$code"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.report-artifact-name }}
+          path: ${{ runner.temp }}/witness-report.json
+          if-no-files-found: ignore

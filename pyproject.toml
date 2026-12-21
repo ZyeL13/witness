@@ -1,18 +1,46 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "witness-gate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic, fail-closed PR integrity gate: proves whether a diff violates the base contract (no LLM reviewer)."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ZyeL13" }]
+keywords = [
+    "ci",
+    "code-review",
+    "integrity",
+    "pull-request",
+    "pytest",
+    "ai-agents",
+    "test-weakening",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+# Runtime deps: stdlib + PyYAML only, by design (spec section 1).
 dependencies = ["PyYAML>=6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/ZyeL13/witness"
+Repository = "https://github.com/ZyeL13/witness"
+Issues = "https://github.com/ZyeL13/witness/issues"
+Releases = "https://github.com/ZyeL13/witness/releases"
 
 [project.scripts]
 witness = "witness.cli:main"
