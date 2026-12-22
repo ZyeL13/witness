@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import ast_audit, exec_check, gate_guard, git_ops
+from . import ast_audit, exec_check, gate_guard, git_ops, rust_exec
 from .gate_guard import DepInfo, Policy
 from .verdict import Finding, build_report
 
@@ -28,7 +28,7 @@ NONE_DEV_WARNING = (
 )
 
 
-def _env_lock_sha256(sandbox: str, image: str) -> str:
+def _env_lock_sha256(sandbox: str, image: str, adapter: str = "python") -> str:
     try:
         pytest_version = importlib.metadata.version("pytest")
     except importlib.metadata.PackageNotFoundError:
@@ -40,6 +40,14 @@ def _env_lock_sha256(sandbox: str, image: str) -> str:
         # Immutable image ID, not the movable tag (audit M7).
         "image": exec_check.docker_image_id(image) if sandbox == "docker" else None,
     }
+    if adapter == "rust":
+        # Adapter + toolchain identity. Python payloads stay byte-identical
+        # to pre-rust reports. In docker mode the image ID pins the
+        # toolchain; none-dev-only records local cargo/rustc versions
+        # (best effort, "unknown" fallback).
+        payload["adapter"] = "rust"
+        if sandbox == "none-dev-only":
+            payload.update(rust_exec.toolchain_versions())
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
 
@@ -222,18 +230,84 @@ def _reconcile(
     return out
 
 
+def _run_rust_pipeline(
+    *,
+    repo_path: Path,
+    base_sha: str,
+    head_sha: str,
+    policy: Policy,
+    base_tree: dict,
+    head_tree: dict,
+    sandbox: str,
+    image: str,
+    runs: dict[str, exec_check.RunResult],
+    findings: list[Finding],
+) -> bool:
+    """Rust adapter pipeline: gate + audit_rust + 3 cargo runs + compare.
+
+    No pytest collection patterns, base config, ast_audit, or Python
+    reconciliation (dep-mismatch / parametrize / signature tie-breaks):
+    compile-failure taxonomy lives in rust_exec.compare_rust.
+    Returns infra_error. Mutates runs/findings in place.
+    """
+    gate_findings, _dep_info = gate_guard.check_gate(
+        repo_path, base_sha, head_sha, policy, base_tree, head_tree,
+    )
+    findings.extend(gate_findings)
+
+    base_files, _ = rust_exec.rs_source_files(repo_path, base_tree)
+    head_files, _ = rust_exec.rs_source_files(repo_path, head_tree)
+    try:
+        from . import rust_audit
+
+        findings.extend(rust_audit.audit_rust(base_files, head_files))
+    except Exception as exc:  # missing/broken audit module: fail closed
+        findings.append(Finding(
+            "EXEC_INFRA_ERROR", "BLOCK",
+            reason_code="RUST_AUDIT_UNAVAILABLE",
+            detail=f"rust audit failed to run: {exc}",
+        ))
+        return True
+
+    infra_error = False
+    work_root = Path(tempfile.mkdtemp(prefix="witness-rust-"))
+    try:
+        for name in ("A", "B", "C"):
+            runs[name] = rust_exec.run_once_rust(
+                run=name, repo=repo_path, policy=policy,
+                base_tree=base_tree, head_tree=head_tree,
+                work_root=work_root, sandbox=sandbox, image=image,
+            )
+            findings.extend(runs[name].splice_findings)
+            if runs[name].infra_error:
+                infra_error = True
+                break  # fail-closed; remaining runs stay not_run
+    finally:
+        for snapshot in work_root.glob("snapshot-*"):
+            git_ops.restore_writable(snapshot)
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    findings.extend(rust_exec.compare_rust(
+        runs["A"], runs["B"], runs["C"], policy=policy,
+    ))
+    return infra_error
+
+
 def verify(
     repo: str | Path,
     base_ref: str,
     head_ref: str,
     out_path: str | Path,
     sandbox: str = "docker",
-    image: str = exec_check.DEFAULT_DOCKER_IMAGE,
+    image: str | None = None,
 ) -> tuple[int, dict | None]:
     """Run the full pipeline. Returns (exit_code, report or None).
 
     Report is None only when --out itself is rejected (inside repo/symlink),
     in which case nothing is written and exit code is 1.
+
+    image=None means "adapter default": witness-runner:latest for python,
+    witness-runner-rust:latest for rust. An explicit image always wins.
     """
     started = time.monotonic()
     nonce = secrets.token_hex(8)
@@ -267,13 +341,17 @@ def verify(
     base_sha = head_sha = ""
     policy_sha256 = hashlib.sha256(b"").hexdigest()
     infra_error = False
+    adapter = "python"
+    # Resolved after policy load (adapter default); python default until
+    # then so early fail-closed reports still carry a sane env lock.
+    resolved_image = image if image is not None else exec_check.DEFAULT_DOCKER_IMAGE
 
     def finish() -> tuple[int, dict]:
         report = build_report(
             base_sha=base_sha,
             head_sha=head_sha,
             policy_sha256=policy_sha256,
-            env_lock_sha256=_env_lock_sha256(sandbox, image),
+            env_lock_sha256=_env_lock_sha256(sandbox, resolved_image, adapter),
             runs={name: runs[name].summary() for name in ("A", "B", "C")},
             findings=findings,
             infra_error=infra_error,
@@ -316,6 +394,9 @@ def verify(
             detail=f"invalid policy in base commit: {exc}",
         ))
         return finish()
+    adapter = policy.adapter
+    if image is None and adapter == "rust":
+        resolved_image = rust_exec.DEFAULT_RUST_DOCKER_IMAGE
 
     try:
         base_tree = git_ops.list_tree(repo_path, base_sha)
@@ -326,6 +407,32 @@ def verify(
             "EXEC_INFRA_ERROR", "BLOCK",
             reason_code="GIT_TREE_FAILED", detail=str(exc),
         ))
+        return finish()
+
+    if adapter == "rust":
+        # Rust analogue of the test_paths check: the manifest must exist
+        # in base as a regular file, else it is a policy diagnostic, not
+        # a cargo infra error.
+        manifest_entry = base_tree.get(policy.rust.manifest)
+        if (
+            manifest_entry is None
+            or manifest_entry.type != "blob"
+            or manifest_entry.mode == "120000"
+        ):
+            findings.append(Finding(
+                "POLICY_INVALID", "BLOCK", file=".witness.yml",
+                reason_code="MANIFEST_NOT_IN_BASE",
+                detail=f"rust.manifest {policy.rust.manifest!r} not present "
+                       "as a regular file in base commit; fix the policy "
+                       "in base or add the manifest there first",
+            ))
+            return finish()
+        infra_error = _run_rust_pipeline(
+            repo_path=repo_path, base_sha=base_sha, head_sha=head_sha,
+            policy=policy, base_tree=base_tree, head_tree=head_tree,
+            sandbox=sandbox, image=resolved_image,
+            runs=runs, findings=findings,
+        )
         return finish()
 
     # test_paths must exist in base; a missing entry is a policy
@@ -367,7 +474,7 @@ def verify(
             run="A", repo=repo_path, policy=policy,
             base_tree=base_tree, head_tree=head_tree,
             work_root=work_root, cfg_file=cfg_file,
-            sandbox=sandbox, image=image, patterns=patterns,
+            sandbox=sandbox, image=resolved_image, patterns=patterns,
         )
         collected_files = {
             nodeid.split("::", 1)[0] for nodeid in runs["A"].collected
@@ -389,7 +496,7 @@ def verify(
                     run=name, repo=repo_path, policy=policy,
                     base_tree=base_tree, head_tree=head_tree,
                     work_root=work_root, cfg_file=cfg_file,
-                    sandbox=sandbox, image=image, patterns=patterns,
+                    sandbox=sandbox, image=resolved_image, patterns=patterns,
                     collected_files=collected_files,
                 )
                 if runs[name].infra_error:
@@ -444,8 +551,10 @@ def main(argv: list[str] | None = None) -> int:
         help="docker (default) or none-dev-only (local dev, no isolation)",
     )
     verify_parser.add_argument(
-        "--image", default=exec_check.DEFAULT_DOCKER_IMAGE,
-        help="sandbox image containing python + pytest (docker mode)",
+        "--image", default=None,
+        help="sandbox image (docker mode); default is adapter-dependent: "
+             "witness-runner:latest (python) or "
+             "witness-runner-rust:latest (rust)",
     )
     args = parser.parse_args(argv)
     if args.command == "verify":

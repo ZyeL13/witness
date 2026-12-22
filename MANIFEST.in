@@ -2,6 +2,8 @@
 # real-repo-tests/ (evidence reports) and .github/ stay in git only.
 include README.md LICENSE WITNESS_V0.1_ENGINEERING_SPEC.md pyproject.toml
 recursive-include examples *.yml
-recursive-include docker Dockerfile
+# Dockerfile (Python) and Dockerfile.rust (Rust adapter, v0.3);
+# examples/*.yml covers github-workflow.yml and rust-witness.yml.
+recursive-include docker Dockerfile Dockerfile.rust
 global-exclude *.py[cod]
 prune real-repo-tests

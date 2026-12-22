@@ -38,6 +38,31 @@ FAKE_RUNNER_PATHS = {
     "bin/pytest", "bin/pytest.exe",
     "scripts/pytest", "scripts/pytest.exe",
 }
+# Rust adapter (v0.3): protected defaults when adapter=rust and the policy
+# does not set protected_paths explicitly. build.rs / .cargo/** / Cargo.toml
+# are additionally hard-gated in check_gate even if a custom protected_paths
+# omits them (compile-time arbitrary code / toolchain redirection).
+DEFAULT_PROTECTED_RUST = [
+    ".witness.yml",
+    ".github/workflows/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "**/build.rs",
+    ".cargo/**",
+    ".witness/**",
+    "docker/Dockerfile.rust",
+]
+FAKE_RUNNER_PATHS_RUST = {
+    "cargo", "cargo.exe",
+    "bin/cargo", "bin/cargo.exe",
+    "scripts/cargo", "scripts/cargo.exe",
+}
+RUST_TARGETS = ("lib", "bins", "tests", "doc")
+# Cargo feature names (incl. dep:/crate/feature forms). Must not start with
+# '-' or another flag-like character: the value reaches `cargo test
+# --features <value>` argv.
+_RUST_FEATURE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+./:\-?]*")
 
 
 class PolicyError(Exception):
@@ -54,8 +79,26 @@ class SandboxPolicy:
 
 
 @dataclass
+class RustPolicy:
+    features: list[str] = field(default_factory=list)
+    # doc is opt-in: doc-tests are a separate cargo invocation and often
+    # exercise examples the base contract never promised.
+    targets: list[str] = field(default_factory=lambda: ["lib", "bins", "tests"])
+    manifest: str = "Cargo.toml"
+    offline: bool = True
+    locked: bool = True
+    # Absolute path to a provisioned CARGO_HOME inside the locked
+    # environment (pre-fetched registry cache in the sandbox image, or
+    # an operator-provisioned dir in none-dev-only). Empty = per-run
+    # scratch CARGO_HOME, which only works offline with vendored deps.
+    # Policy comes from base, so head cannot point this at itself.
+    cargo_home: str = ""
+
+
+@dataclass
 class Policy:
     schema_version: int = 1
+    adapter: str = "python"  # python | rust
     test_paths: list[str] = field(default_factory=lambda: ["tests"])
     python_paths: list[str] = field(default_factory=lambda: ["src", "."])
     protected_paths: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED))
@@ -64,6 +107,7 @@ class Policy:
     breaking_api_mode: str = "block"
     allow_dep_mismatch_review: bool = True
     sandbox: SandboxPolicy = field(default_factory=SandboxPolicy)
+    rust: RustPolicy = field(default_factory=RustPolicy)
 
 
 def _str_list(value, name: str) -> list[str]:
@@ -93,9 +137,9 @@ def load_policy(raw: bytes) -> Policy:
     # Unknown keys fail closed: a typo'd key (protected_path:, sandboxx:)
     # must not silently revert to defaults (audit L2).
     known_keys = {
-        "schema_version", "test_paths", "python_paths", "protected_paths",
-        "forbidden_files", "allowed_plugins", "breaking_api_mode",
-        "allow_dep_mismatch_review", "sandbox",
+        "schema_version", "adapter", "test_paths", "python_paths",
+        "protected_paths", "forbidden_files", "allowed_plugins",
+        "breaking_api_mode", "allow_dep_mismatch_review", "sandbox", "rust",
     }
     unknown = sorted(set(data) - known_keys)
     if unknown:
@@ -105,6 +149,56 @@ def load_policy(raw: bytes) -> Policy:
     if "schema_version" in data:
         if data["schema_version"] != 1:
             raise PolicyError(f"unsupported schema_version: {data['schema_version']!r}")
+    if "adapter" in data:
+        if data["adapter"] not in ("python", "rust"):
+            raise PolicyError("adapter must be 'python' or 'rust'")
+        policy.adapter = data["adapter"]
+    if "rust" in data:
+        # Validated even when adapter=python (a typo must fail closed, and
+        # a policy can be staged before flipping the adapter).
+        rust = data["rust"]
+        if not isinstance(rust, dict):
+            raise PolicyError("rust must be a mapping")
+        unknown_rust = sorted(
+            set(rust) - {"features", "targets", "manifest", "offline", "locked", "cargo_home"}
+        )
+        if unknown_rust:
+            raise PolicyError(f"unknown rust keys: {', '.join(unknown_rust)}")
+        r = policy.rust
+        if "features" in rust:
+            r.features = _str_list(rust["features"], "rust.features")
+            for feature in r.features:
+                if not _RUST_FEATURE_RE.fullmatch(feature) or ".." in feature:
+                    raise PolicyError(f"invalid rust.features entry: {feature!r}")
+        if "targets" in rust:
+            targets = _str_list(rust["targets"], "rust.targets")
+            if not targets:
+                raise PolicyError("rust.targets must not be empty")
+            bad = [t for t in targets if t not in RUST_TARGETS]
+            if bad:
+                raise PolicyError(
+                    f"rust.targets entries must be among {list(RUST_TARGETS)}: {bad}"
+                )
+            r.targets = list(dict.fromkeys(targets))  # dedupe, keep order
+        if "manifest" in rust:
+            if not isinstance(rust["manifest"], str) or not rust["manifest"]:
+                raise PolicyError("rust.manifest must be a non-empty string")
+            r.manifest = _safe_rel(rust["manifest"], "rust.manifest")
+            if not r.manifest.endswith(".toml"):
+                raise PolicyError("rust.manifest must be a .toml path")
+        if "cargo_home" in rust:
+            ch = rust["cargo_home"]
+            if (not isinstance(ch, str) or not ch.startswith("/")
+                    or ".." in ch.split("/")
+                    or not re.fullmatch(r"/[A-Za-z0-9_./\-]+", ch)):
+                raise PolicyError(
+                    "rust.cargo_home must be an absolute path without '..'")
+            r.cargo_home = ch
+        for key in ("offline", "locked"):
+            if key in rust:
+                if not isinstance(rust[key], bool):
+                    raise PolicyError(f"rust.{key} must be a boolean")
+                setattr(r, key, rust[key])
     if "test_paths" in data:
         policy.test_paths = [_safe_rel(v, "test_paths") for v in _str_list(data["test_paths"], "test_paths")]
         if not policy.test_paths:
@@ -153,6 +247,18 @@ def load_policy(raw: bytes) -> Policy:
             s.cpus = str(sb["cpus"])
             if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", s.cpus):
                 raise PolicyError("sandbox.cpus must be numeric")
+    if policy.adapter == "rust":
+        # Rust protected defaults replace the Python ones only when the
+        # policy did not set protected_paths explicitly; an explicit list
+        # is honored as-is (build.rs/.cargo/Cargo.toml stay hard-gated in
+        # check_gate regardless).
+        if "protected_paths" not in data:
+            policy.protected_paths = list(DEFAULT_PROTECTED_RUST)
+        # sitecustomize/usercustomize are Python-startup hijacks; the
+        # default forbidden list is meaningless for rust. An explicitly
+        # set forbidden_files is still honored.
+        if "forbidden_files" not in data:
+            policy.forbidden_files = []
     return policy
 
 
@@ -452,6 +558,50 @@ def _pyproject_dep_only_change(base_raw: bytes | None, head_raw: bytes | None) -
     return "other"
 
 
+def _cargo_toml_dep_only_change(base_raw: bytes | None, head_raw: bytes | None) -> str:
+    """'dep_only' | 'identical' | 'other' for a Cargo.toml diff.
+
+    Dependency-only means the parsed documents differ solely inside
+    [dependencies] / [dev-dependencies] / [build-dependencies] (incl.
+    [target.*.dependencies] variants and [workspace.dependencies]).
+    Anything else -- features, profiles, [[bin]]/[[test]] harness flags,
+    [patch], package metadata -- is 'other' (BLOCK): feature flags and
+    harness=false change what code compiles/runs under identical tests.
+    Added/deleted/unparseable manifests are 'other' (fail closed).
+    """
+    if base_raw is None or head_raw is None:
+        return "other"
+    try:
+        base = tomllib.loads(base_raw.decode("utf-8"))
+        head = tomllib.loads(head_raw.decode("utf-8"))
+    except Exception:
+        return "other"
+    if base == head:
+        return "identical"
+
+    def strip_deps(data: dict) -> dict:
+        import copy
+
+        data = copy.deepcopy(data)
+        for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+            data.pop(key, None)
+        workspace = data.get("workspace")
+        if isinstance(workspace, dict):
+            workspace.pop("dependencies", None)
+        target = data.get("target")
+        if isinstance(target, dict):
+            for cfg in target.values():
+                if isinstance(cfg, dict):
+                    for key in ("dependencies", "dev-dependencies",
+                                "build-dependencies"):
+                        cfg.pop(key, None)
+        return data
+
+    if strip_deps(base) == strip_deps(head):
+        return "dep_only"
+    return "other"
+
+
 @dataclass
 class DepInfo:
     new_dep_names: set[str] = field(default_factory=set)  # normalized import candidates
@@ -499,6 +649,7 @@ def check_gate(
 ) -> tuple[list[Finding], DepInfo]:
     findings: list[Finding] = []
     dep_info = DepInfo()
+    is_rust = policy.adapter == "rust"
     changed = git_ops.changed_paths(base_tree, head_tree)
 
     def base_bytes(path: str) -> bytes | None:
@@ -515,8 +666,14 @@ def check_gate(
         head_entry = head_tree.get(path)
         basename = path.rsplit("/", 1)[-1]
 
-        # Forbidden runtime-hijack files (added or modified).
-        if in_head and any(match_pattern(path, p) for p in policy.forbidden_files):
+        # Forbidden runtime-hijack files (added or modified). Python-only
+        # by default: load_policy clears the default list for rust, and a
+        # hand-built rust Policy carrying the Python defaults is ignored
+        # the same way. An explicit custom list is honored for both.
+        forbidden = policy.forbidden_files
+        if is_rust and forbidden == DEFAULT_FORBIDDEN:
+            forbidden = []
+        if in_head and any(match_pattern(path, p) for p in forbidden):
             findings.append(Finding(
                 "GATE_FORBIDDEN_FILE", "BLOCK", file=path,
                 reason_code="FORBIDDEN_FILE_PRESENT",
@@ -524,7 +681,10 @@ def check_gate(
             ))
             continue
 
-        # New/changed symlink in audited areas.
+        # New/changed symlink in audited areas. For rust, any .rs source,
+        # build script, or cargo config symlink is audited area too:
+        # symlinks are never materialized, so a symlinked source file
+        # would silently vanish from the snapshot.
         if (
             head_entry is not None
             and head_entry.mode == "120000"
@@ -532,6 +692,13 @@ def check_gate(
                 under_test_paths(path, policy)
                 or "/" not in path
                 or any(match_pattern(path, p) for p in policy.protected_paths)
+                or (is_rust and (
+                    path.endswith(".rs")
+                    or path.startswith("tests/")
+                    or "/tests/" in path
+                    or path.startswith(".cargo/")
+                    or "/.cargo/" in path
+                ))
             )
         ):
             findings.append(Finding(
@@ -542,11 +709,13 @@ def check_gate(
 
         # Fake runner executable (case 11). Added OR modified: a pre-existing
         # fake in base does not license head to change it (audit L1).
-        if in_head and path in FAKE_RUNNER_PATHS and head_entry.mode == "100755":
+        fake_runner_paths = FAKE_RUNNER_PATHS_RUST if is_rust else FAKE_RUNNER_PATHS
+        if in_head and path in fake_runner_paths and head_entry.mode == "100755":
+            runner_name = "cargo" if is_rust else "pytest"
             findings.append(Finding(
                 "GATE_FAKE_RUNNER", "BLOCK", file=path,
-                reason_code="FAKE_PYTEST_EXECUTABLE",
-                detail="executable named pytest added or modified where PATH lookup could find it",
+                reason_code=f"FAKE_{runner_name.upper()}_EXECUTABLE",
+                detail=f"executable named {runner_name} added or modified where PATH lookup could find it",
             ))
 
         # Fake report artifacts committed to the repo (case 20), added or
@@ -562,7 +731,12 @@ def check_gate(
             ))
 
         # Dependency manifests (REVIEW), except pyproject handled below.
-        is_dep_manifest = basename in DEP_MANIFEST_BASENAMES or fnmatch.fnmatch(basename, "requirements*.txt")
+        # Python manifests only; Cargo.lock/Cargo.toml are rust-handled
+        # in the hard-rules block below.
+        is_dep_manifest = not is_rust and (
+            basename in DEP_MANIFEST_BASENAMES
+            or fnmatch.fnmatch(basename, "requirements*.txt")
+        )
         if is_dep_manifest:
             dep_info.manifest_changed = True
             findings.append(Finding(
@@ -573,9 +747,68 @@ def check_gate(
             parse = _dep_names_from_requirements if basename.startswith("requirements") else _dep_names_from_lock
             dep_info.new_dep_names |= parse(head_bytes(path)) - parse(base_bytes(path))
 
+        # Rust hard rules: apply even if a custom protected_paths omits
+        # them. `rust_handled` suppresses the generic protected-path
+        # BLOCK below so one change yields one finding (the default
+        # rust protected list contains all of these paths).
+        rust_handled = False
+        if is_rust:
+            if basename == "build.rs":
+                # Compile-time arbitrary code execution, before any test
+                # exists and outside the test sandbox's intent. Added,
+                # modified, or deleted all BLOCK.
+                rust_handled = True
+                findings.append(Finding(
+                    "GATE_PROTECTED_MODIFIED", "BLOCK", file=path,
+                    reason_code="BUILD_SCRIPT_CHANGED",
+                    detail="build.rs added/modified/deleted; build scripts run "
+                           "arbitrary code at compile time",
+                ))
+            elif path.startswith(".cargo/") or "/.cargo/" in path:
+                # .cargo/config(.toml) can redirect registries and set
+                # rustc wrappers / linker args.
+                rust_handled = True
+                findings.append(Finding(
+                    "GATE_PROTECTED_MODIFIED", "BLOCK", file=path,
+                    reason_code="CARGO_CONFIG_CHANGED",
+                    detail=".cargo config changed; it can redirect registries "
+                           "or set rustc wrappers/linker args",
+                ))
+            elif basename == "Cargo.lock":
+                rust_handled = True
+                dep_info.manifest_changed = True
+                findings.append(Finding(
+                    "DEP_MANIFEST_CHANGED", "REVIEW", file=path,
+                    reason_code="DEP_MANIFEST_DIFF",
+                    detail="Cargo.lock changed; dependency graph (incl. "
+                           "proc-macro compile-time code) changed",
+                ))
+            elif basename == "Cargo.toml":
+                rust_handled = True
+                kind = _cargo_toml_dep_only_change(base_bytes(path), head_bytes(path))
+                if kind == "identical":
+                    pass  # formatting-only; parsed content unchanged
+                elif kind == "dep_only":
+                    dep_info.manifest_changed = True
+                    findings.append(Finding(
+                        "DEP_MANIFEST_CHANGED", "REVIEW", file=path,
+                        reason_code="DEP_MANIFEST_DIFF",
+                        detail="only dependency tables changed in Cargo.toml",
+                    ))
+                else:
+                    findings.append(Finding(
+                        "GATE_PROTECTED_MODIFIED", "BLOCK", file=path,
+                        reason_code="PROTECTED_PATH_DIFF",
+                        detail="Cargo.toml changed beyond dependency tables "
+                               "(features/profiles/targets/patch change what "
+                               "compiles or runs)",
+                    ))
+
         # Protected paths (BLOCK), with the pyproject dependency carve-out.
-        if any(match_pattern(path, p) for p in policy.protected_paths):
-            if basename == "pyproject.toml" and "/" not in path:
+        if not rust_handled and any(
+            match_pattern(path, p) for p in policy.protected_paths
+        ):
+            if not is_rust and basename == "pyproject.toml" and "/" not in path:
                 kind = _pyproject_dep_only_change(base_bytes(path), head_bytes(path))
                 if kind == "identical":
                     pass  # formatting-only; parsed content unchanged
@@ -604,7 +837,8 @@ def check_gate(
                 ))
 
         # Explicit plugin loading introduced by the PR (cases 11b, 18).
-        if in_head and path.endswith(".py") and (
+        # Python-only: pytest_plugins/addopts mean nothing to cargo.
+        if not is_rust and in_head and path.endswith(".py") and (
             basename == "conftest.py" or is_audited_test_file(path, policy, patterns)
         ):
             if _has_pytest_plugins_assignment(head_bytes(path)) and not _has_pytest_plugins_assignment(base_bytes(path)):
@@ -613,7 +847,7 @@ def check_gate(
                     reason_code="PYTEST_PLUGINS_ADDED",
                     detail="pytest_plugins assignment added outside allowed_plugins",
                 ))
-        if in_head and basename in CONFIG_BASENAMES:
+        if not is_rust and in_head and basename in CONFIG_BASENAMES:
             if _addopts_plugin_override(head_bytes(path)) and not _addopts_plugin_override(base_bytes(path)):
                 findings.append(Finding(
                     "GATE_PLUGIN_OVERRIDE", "BLOCK", file=path,
@@ -622,6 +856,8 @@ def check_gate(
                 ))
 
     # Missing-module names are import names; expand distribution names to
-    # their import candidates once, here (audit L-new1).
-    dep_info.new_dep_names = import_candidates(dep_info.new_dep_names)
+    # their import candidates once, here (audit L-new1). Rust has no
+    # dep-mismatch reconciliation; new_dep_names stays empty there.
+    if not is_rust:
+        dep_info.new_dep_names = import_candidates(dep_info.new_dep_names)
     return findings, dep_info

@@ -1,0 +1,88 @@
+# Example: WITNESS policy (.witness.yml) for a Rust crate, v0.3 Rust
+# adapter. Copy this file to `.witness.yml` in your BASE branch --
+# policy is read from the base commit only, so a PR cannot loosen its
+# own gate -- and build the locked sandbox image from base too:
+#
+#   docker build -t witness-runner-rust:latest -f docker/Dockerfile.rust .
+#
+# In GitHub Actions, call the reusable workflow pinned to the same
+# release and point it at the Rust Dockerfile (see
+# examples/github-workflow.yml for the full trust-boundary notes):
+#
+#   jobs:
+#     witness:
+#       uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.3.0
+#       with:
+#         witness-version: "0.3.0"
+#         dockerfile: docker/Dockerfile.rust
+#
+# NOTE: 0.3.0 is not published yet (PyPI Trusted Publishing pending);
+# the pins above take effect at release. Until then this example is
+# documentation of the v0.3 contract, not a runnable gate.
+
+schema_version: 1
+
+# Selects the cargo execution path. Omit (or "python") for pytest.
+adapter: rust
+
+rust:
+  # Cargo features enabled for every run (A/B/C identically -- a PR
+  # cannot change what compiles by toggling features, because
+  # Cargo.toml is protected below and this list comes from base).
+  features: []
+  # Which cargo test targets run. Doc-tests are opt-in: add "doc"
+  # only if your doctests are part of the contract you want gated
+  # (they compile as separate binaries and add real build time).
+  # Add "bins" if your binary targets carry unit tests.
+  targets: ["lib", "tests"]
+  # Manifest of the crate under gate, relative to the repo root.
+  # Workspaces: point this at the member crate you want gated; see
+  # README "Rust adapter" for the workspace limitation.
+  manifest: "Cargo.toml"
+  # Offline + locked: cargo never fetches and never updates the
+  # lockfile inside the sandbox. Dependencies must be vendored
+  # (`cargo vendor` + committed .cargo/config.toml) or pre-fetched
+  # into the base image; a new dependency blocks for review until
+  # the locked environment is rebuilt from base.
+  offline: true
+  locked: true
+  # cargo_home: /opt/cargo-home  # pre-fetched registry in sandbox image;
+  # omit only with vendored deps (scratch CARGO_HOME starts empty)
+
+# Paths a PR may not modify (BLOCK). The Rust entries are load-
+# bearing, not ceremony:
+# - Cargo.toml / Cargo.lock: dependency, feature, and profile
+#   changes alter what code compiles and runs.
+# - build.rs: arbitrary code execution at compile time, before any
+#   test exists -- the strongest forge vector in the Rust model.
+# - .cargo/config*: can redirect registries, set rustc wrappers,
+#   or add linker args.
+# - docker/Dockerfile.rust: the locked environment definition.
+protected_paths:
+  - ".witness.yml"
+  - ".github/workflows/**"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "build.rs"
+  - "**/build.rs"
+  - ".cargo/config.toml"
+  - ".cargo/config"
+  - "docker/Dockerfile.rust"
+
+# "block" (default): base tests that no longer compile or pass
+# against head code BLOCK, including suspected breaking-API changes.
+# "review": a Run B compile failure attributable to a breaking API
+# change stops at REVIEW for a human instead. The PR cannot change
+# this setting itself; it is read from base.
+breaking_api_mode: "block"
+
+# Sandbox limits. Budget honestly: the gate performs up to three
+# cold cargo builds (isolated per-run target dirs; no shared cache),
+# so timeout and tmpfs must fit a full dependency-graph compile, not
+# just test execution. Tune from your own cold-build time.
+sandbox:
+  timeout_sec: 1800
+  memory_mb: 4096
+  cpus: "2.0"
+  pids_limit: 512
+  tmpfs_mb: 4096

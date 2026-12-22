@@ -13,7 +13,7 @@ def _project():
 def test_distribution_identity():
     project = _project()
     assert project["name"] == "witness-gate"
-    assert project["version"] == "0.2.0"
+    assert project["version"] == "0.3.0"
     assert project["license"] == "MIT"
     assert project["license-files"] == ["LICENSE"]
     assert (ROOT / "LICENSE").is_file()
@@ -43,3 +43,13 @@ def test_reusable_workflow_pins_match_version():
     assert f'default: "{version}"' in reusable
     assert f"witness-verify.yml@v{version}" in example
     assert f'witness-version: "{version}"' in example
+
+
+def test_rust_runner_dockerfile_packaged():
+    # v0.3 Rust adapter: the locked Rust sandbox image definition ships
+    # in the sdist alongside the Python one, so adopters can build
+    # witness-runner-rust from the same release they pinned.
+    assert (ROOT / "docker/Dockerfile.rust").is_file()
+    assert (ROOT / "examples/rust-witness.yml").is_file()
+    manifest = (ROOT / "MANIFEST.in").read_text()
+    assert "Dockerfile.rust" in manifest

@@ -142,9 +142,9 @@ permissions:
   contents: read
 jobs:
   witness:
-    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.2.0
+    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.3.0
     with:
-      witness-version: "0.2.0"
+      witness-version: "0.3.0"
 ```
 
 Trust model: `pull_request_target` takes the caller definition from
@@ -207,6 +207,157 @@ together per release; bump both deliberately after reviewing the
 release notes. PyPI releases are published from version tags via
 Trusted Publishing (OIDC, no API token).
 
+## Rust adapter (v0.3)
+
+> **Not published yet.** 0.3.0 is not on PyPI (Trusted Publishing
+> pending publisher setup); the `@v0.3.0` / `witness-version: "0.3.0"`
+> pins in this README and the examples take effect at release. Do not
+> read the Rust section as a claim that `pip install witness-gate`
+> gives you the adapter today.
+
+The same 3-run contract, mapped to cargo. Policy selects it from the
+base commit (full annotated example: `examples/rust-witness.yml`):
+
+```yaml
+schema_version: 1
+adapter: rust
+rust:
+  features: []              # cargo features, identical in A/B/C
+  targets: ["lib", "tests"] # doc-tests opt-in: add "doc"
+  manifest: "Cargo.toml"
+  offline: true             # cargo never fetches in the sandbox
+  locked: true              # cargo never updates Cargo.lock
+protected_paths:
+  - ".witness.yml"
+  - ".github/workflows/**"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "build.rs"
+  - "**/build.rs"
+  - ".cargo/config.toml"
+  - ".cargo/config"
+  - "docker/Dockerfile.rust"
+breaking_api_mode: "block"
+sandbox:
+  timeout_sec: 1800         # budget for cold compiles, see below
+  memory_mb: 4096
+  cpus: "2.0"
+  pids_limit: 512
+  tmpfs_mb: 4096
+```
+
+### How the runs map
+
+- **Run A**: base crate as-is (baseline nodeids/status).
+- **Run B**: base tests against head production code. Rust unit tests
+  live inside production files, so this is a **splice overlay**, not a
+  file overlay: each head `#[cfg(test)] mod` item is replaced with the
+  base version, base test modules deleted in head are restored,
+  head-only test modules are dropped, `#[cfg(test)] mod foo;` file
+  modules are overlaid from base, and `tests/**` is replaced wholesale
+  from base. Head production code outside test modules is untouched,
+  so Run B really is "base tests, head code" -- whole-file replacement
+  would lose the head change in any file that also contains tests.
+- **Run C**: head crate as-is.
+
+Nodeids are binary-qualified (`<kind>:<target>::<module::path::test>` (kind = lib/bin/test/doc)), so the
+same test name in the lib and an integration binary does not collide.
+`#[ignore]` counts as skipped; an increase from A to C is a finding.
+Doc-tests run only when `"doc"` is in `rust.targets` (opt-in: they are
+separate binaries and add real compile time).
+
+Static weakening rules are delta-only against base, in the `RUST_*`
+family: deleted/renamed `#[test]`s, added `#[ignore]`, tautological or
+removed assertions (`assert!(true)`, dropped `assert_eq!`), widened
+`#[should_panic]`, and `#[cfg(...)]` gating that compiles a test away.
+The rules are **enumerative**: they catch the shapes they name. Run B
+identity is the backstop for weakening shapes nobody enumerated, as in
+the Python adapter.
+
+### Protected build surface
+
+`Cargo.toml`, `Cargo.lock`, `build.rs` (any depth), and
+`.cargo/config(.toml)` are protected paths in the example policy and
+should stay that way: dependency/feature/profile changes alter what
+compiles, `build.rs` is arbitrary code execution at compile time
+before any test exists, and cargo config can redirect registries or
+set rustc wrappers. A PR touching them BLOCKs for maintainer review
+via the base branch, exactly like a `conftest.py` change.
+
+### Compile-failure taxonomy
+
+Rust makes one failure mode common that Python only hints at: base
+tests spliced onto head code may not compile, because tests use
+private items (`use super::*`) and head legitimately changed the API.
+
+- **Run A does not compile / baseline not green**: BLOCK. A red or
+  unbuildable baseline proves nothing.
+- **Run B does not compile**: BLOCK by default. With
+  `breaking_api_mode: "review"` in the **base** policy, a Run B
+  compile failure stops at REVIEW for a human to judge breaking-API
+  vs sabotage. The PR cannot flip this setting itself.
+- **Run C does not compile**: BLOCK. Head does not build its own
+  tests; there is nothing to review.
+
+A compile failure is never silently treated as "no tests ran, PASS":
+missing or unparseable test evidence fails closed.
+
+### Sandbox, offline deps, and cost honesty
+
+Default image is `witness-runner-rust:latest`, built from base via
+`docker/Dockerfile.rust` (pinned toolchain digest, cargo/rustc + git,
+`CARGO_NET_OFFLINE=true`); `--image` overrides, and the reusable
+workflow builds it when called with `dockerfile: docker/Dockerfile.rust`.
+The verifier runs outside the container; head code compiles and runs
+only inside it (`--network=none`, non-root, read-only source).
+
+Offline is an assumption you must satisfy, not magic: dependencies
+must be vendored (`cargo vendor` with the source-replacement snippet
+committed in base `.cargo/config.toml`) or pre-fetched into the base
+image and pointed at with `rust.cargo_home` (absolute path in the
+locked environment; omitted, each run gets an empty scratch
+CARGO_HOME and only vendored deps resolve offline). The registry
+cache is shared across runs while target dirs are isolated; cargo
+verifies cache contents against Cargo.lock checksums, and run order
+A/B/C means cache tampering by head code can only affect Run C,
+never the A-vs-B contract comparison
+image. A PR adding a dependency BLOCKs on the protected
+`Cargo.toml`/`Cargo.lock` until the locked environment is rebuilt from
+base. WITNESS never fetches crates from PR code.
+
+Cost, plainly: per-run target dirs are isolated (a shared
+`CARGO_TARGET_DIR` across A/B/C is a cache-poisoning surface -- the
+spike in `rust-spike/SPIKE.md` observed Run C reporting Run B's
+failure from reused artifacts), so the gate costs **roughly three cold
+cargo builds** of your dependency graph. On the spike crate (~380
+tests) that was ~12 minutes isolated vs ~6 shared-warm. Size
+`sandbox.timeout_sec` and `tmpfs_mb` for cold compiles, and expect
+this gate to be the slow check in your CI. That is the price of the
+Run B evidence; there is no verified-cache shortcut in v0.3.
+
+### Honest limits (Rust-specific)
+
+- **`#[cfg(test)]` helpers inside production code are not spliced.**
+  Helper items and `#[cfg(test)] use` imports outside test modules
+  run as head wrote them in Run B. Same false-negative class as
+  Python helper weakening, more common in Rust.
+- **Macro-generated tests** may not splice or enumerate cleanly;
+  weakening hidden inside a macro invocation is outside the
+  enumerative rules, and a splice that cannot be proven fails closed
+  rather than guessing.
+- **`harness = false` targets are unsupported and fail closed.** The
+  adapter parses the default libtest harness output defensively;
+  a custom harness produces evidence it cannot verify, so it BLOCKs
+  instead of trusting it.
+- **Workspaces**: `rust.manifest` gates one crate. A workspace PR
+  that changes a sibling crate the gated crate depends on by path is
+  only covered to the extent the gated crate's tests exercise it;
+  gate each member you care about, or accept the gap knowingly.
+- Test-aware production code, semantic weakening that keeps assertion
+  shape, and sabotage already present in base remain out of scope,
+  exactly as documented for Python below.
+
+
 ## Dogfooding and CI
 
 This repo gates itself: `.witness.yml` in the base commit defines the
@@ -214,6 +365,10 @@ policy for its own tests, and `.github/workflows/ci.yml` runs, on push
 and pull request:
 
 - the full test suite on Python 3.11 and 3.12;
+- the Rust adapter job: `tests/test_rust_audit.py` +
+  `tests/test_rust_adapter.py` against the runner's cargo, plus a
+  dependency-free fixture-crate end-to-end (clean head PASS,
+  sabotage head BLOCK) under `--sandbox none-dev-only`;
 - a clean-room build of `docker/Dockerfile` (Docker Hub is reachable
   from GitHub runners, unlike the VPS used for the first Docker
   verification) followed by the 12 docker sandbox scenarios in
@@ -295,7 +450,7 @@ Honest limits of v0.1 — read before trusting a PASS:
   AST checks are delta-only: sabotage already present in base is trusted.
 - **New dependencies** cannot pass until the locked environment/image is
   rebuilt; they stop at REVIEW by design.
-- Only Python + pytest + git in v0.1. No SaaS, dashboard, billing, or
+- Python + pytest and (v0.3) Rust + cargo; git in both. No SaaS, dashboard, billing, or
   GitHub App. No claim of beating any other tool without a real benchmark.
 
 ## Development

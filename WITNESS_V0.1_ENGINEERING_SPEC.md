@@ -275,3 +275,172 @@ Aturan kanonikalisasi: `findings` dan daftar `nodeid` selalu diurutkan leksikogr
 - [ ] False positive & false negative yang diketahui terdokumentasi di `README.md` (termasuk batasan perubahan semantik & dependency baru).
 - [ ] File GitHub Action example memisahkan orkestrator dari eksekusi sandbox tanpa `pull_request_target` + secrets.
 
+
+---
+
+## 10. Addendum v0.3: Rust Adapter (cargo)
+
+> **Status:** v0.3 addendum. Sections 1-9 above are the v0.1 contract
+> and are unchanged; this section extends the same model (policy from
+> base, 3 runs, nodeid comparison, fail-closed, no LLM in the verdict
+> path) to Rust/cargo. Where this addendum and the v0.1 text conflict
+> for a Rust policy, this addendum wins; Python policies are
+> unaffected. Evidence base: `rust-spike/SPIKE.md` (2026-12-22).
+> 0.3.0 is not published to PyPI yet (Trusted Publishing pending);
+> nothing here claims otherwise.
+
+### 10.1 Policy schema extension
+
+```yaml
+schema_version: 1
+adapter: rust                # absent / "python" = v0.1 pytest path
+rust:
+  features: []               # cargo features, identical in A/B/C
+  targets: ["lib", "tests"]  # doc-tests opt-in via "doc"; "bins" for bin tests
+  manifest: "Cargo.toml"     # crate under gate, relative to repo root
+  offline: true              # cargo never fetches inside the sandbox
+  locked: true               # cargo never updates Cargo.lock
+protected_paths:             # Rust entries are load-bearing, see 10.4
+  - ".witness.yml"
+  - ".github/workflows/**"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "build.rs"
+  - "**/build.rs"
+  - ".cargo/config.toml"
+  - ".cargo/config"
+  - "docker/Dockerfile.rust"
+breaking_api_mode: "block"   # same semantics as section 3/6, see 10.5
+sandbox:                     # same keys as section 3; size for cold builds
+  timeout_sec: 1800
+  memory_mb: 4096
+  cpus: "2.0"
+  pids_limit: 512
+  tmpfs_mb: 4096
+```
+
+Unknown keys (including inside `rust:`) fail closed, same as section 3.
+Policy is read from the base commit only; a PR cannot change adapter,
+features, targets, or `breaking_api_mode` for its own gate.
+
+### 10.2 Overlay invariant (splice, not file replacement)
+
+Python overlays files because tests live in test files. Rust unit
+tests live inside production files, so Run B is built by
+extract-and-splice on the head snapshot:
+
+1. For every source file present in both trees, each head
+   `#[cfg(test)] mod` item (inline block) is replaced with the base
+   version of that module.
+2. Base test modules deleted in head are restored (appended); head-only
+   test modules are dropped.
+3. `#[cfg(test)] mod foo;` file modules are overlaid from base
+   (resolved from `mod` declarations, not filename guessing -- the
+   spike's `tests.rs` naming hole is the cautionary case).
+4. `tests/**` is replaced wholesale from base.
+5. Head production code outside test modules is byte-untouched.
+
+**Invariant:** every test that exists in base runs in Run B, with its
+base body, against head production code; no head test body runs in
+Run B. Whole-file replacement is forbidden as an implementation
+shortcut: it would discard the head production change in any file that
+also contains tests, defeating Run B. A splice that cannot be proven
+(macro-generated modules, unparseable items) fails closed; it never
+guesses.
+
+### 10.3 Nodeids and outcomes
+
+- Nodeid = binary-qualified libtest name (`<target>::<module::path>`),
+  parsed per test binary. Flat name keying is forbidden: the same test
+  name in lib and integration binaries collides.
+- `--no-fail-fast` is mandatory: cargo's default fail-fast across
+  binaries hides later binaries and truncates nodeid evidence.
+- Outcomes map to the section 4 comparison rules: `ok` = passed,
+  `FAILED` = failed, `ignored` = skipped (A->C increase is a finding).
+  Doc-tests are a separate binary, included only when `"doc"` is in
+  `rust.targets`.
+- Stable cargo has no machine-readable result format; libtest text is
+  parsed defensively. Missing summary, unparseable output, or
+  nodeid/count mismatch fails closed (BLOCK), never PASS.
+  `harness = false` targets are unsupported and fail closed for the
+  same reason: custom-harness output is unverifiable evidence.
+
+### 10.4 Protected build surface
+
+`Cargo.toml` / `Cargo.lock` (dependency, feature, and profile changes
+alter what compiles), `build.rs` at any depth (arbitrary code
+execution at compile time, before any test exists -- stronger than
+the Python shadow-module forge), `.cargo/config(.toml)` (registry
+redirection, rustc wrappers, linker args), and the sandbox Dockerfile
+are protected paths: modification BLOCKs (`GATE_PROTECTED_MODIFIED`)
+and must land via the base branch. Proc-macro dependencies are
+compile-time code pinned by `Cargo.lock`; a lockfile change is
+therefore a code-execution change, not a routine bump.
+
+### 10.5 Compile-failure taxonomy
+
+Base tests spliced onto head code may not compile (private items via
+`use super::*`, legitimate API changes). Classification is by run,
+never by guessing intent:
+
+| Case | Verdict |
+|---|---|
+| Run A compile failure / baseline not green | BLOCK (baseline invalid) |
+| Run B compile failure, `breaking_api_mode: "block"` (default) | BLOCK |
+| Run B compile failure, `breaking_api_mode: "review"` (base policy) | REVIEW |
+| Run C compile failure | BLOCK (head does not build its own tests) |
+| Missing/unparseable test evidence in any run | BLOCK (fail closed) |
+
+REVIEW here means a human judges breaking-API vs sabotage; it is not
+green and never merges alone. A new dependency cannot pass until the
+locked environment is rebuilt from base (10.6); there is no
+auto-fetch path.
+
+### 10.6 Sandbox and offline assumption
+
+Same sandbox contract as section 4 (disposable container per run,
+`--network=none`, non-root, cap-drop, read-only source, resource
+limits, hard timeout, `--pull=never`), with Rust specifics:
+
+- Default image `witness-runner-rust:latest` from
+  `docker/Dockerfile.rust` (pinned toolchain digest, cargo/rustc +
+  git, `CARGO_NET_OFFLINE=true`); `--image` overrides. The verifier
+  runs outside the container.
+- **Per-run isolated `CARGO_TARGET_DIR` is mandatory.** A shared
+  target dir across A/B/C is a cache-poisoning surface (spike:
+  Run C reported Run B's failure from reused artifacts). The cost is
+  roughly three cold builds; `sandbox.timeout_sec` / `tmpfs_mb` must
+  be sized for a full dependency-graph compile. No prebuilt target
+  cache may be baked into the image.
+- Offline assumption: dependencies are vendored (`cargo vendor`,
+  source replacement committed in base `.cargo/config.toml`) or
+  pre-fetched into the base image. Builds inside the sandbox fetch
+  nothing, ever.
+
+### 10.7 Weakening rules (`RUST_*`)
+
+Delta-only against base, enumerative by design: deleted/renamed
+`#[test]`s, added `#[ignore]`, tautological assertions
+(`assert!(true)`), removed assertions in surviving tests, widened or
+added `#[should_panic]`, `#[cfg(...)]` gating that compiles a test
+away. The enumeration is not complete and does not claim to be; Run B
+nodeid identity (10.2/10.3) is the backstop for unenumerated shapes,
+exactly as the AST rules relate to Run B in section 5.
+
+### 10.8 Known limits (Rust-specific)
+
+- `#[cfg(test)]` helper items / imports inside production code are
+  not spliced; head helper code runs in Run B (false-negative class,
+  more common in Rust than Python).
+- Macro-generated tests may not splice or enumerate cleanly; unprovable
+  splices fail closed, weakening inside macro invocations is outside
+  the enumerative rules.
+- `harness = false` unsupported, fail-closed (10.3).
+- Doc-tests opt-in only (10.3); absent `"doc"`, doctest weakening is
+  ungated by design choice recorded in base policy.
+- Workspaces: `rust.manifest` gates one crate; sibling path-dependency
+  changes are covered only as far as the gated crate's tests exercise
+  them.
+- Section 1 non-goals and the README false-positive/negative honesty
+  (test-aware code, semantic weakening, base-present sabotage) apply
+  unchanged.

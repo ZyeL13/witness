@@ -17,7 +17,10 @@
 #   (`witness-gate==<witness-version>`), never from the PR head tree:
 #   no `pip install` of head code, no head build-backend.
 # - Base SHA checkout (trusted/) supplies the policy and, when no
-#   sandbox image is given, the Dockerfile for the locked environment.
+#   sandbox image is given, the Dockerfile for the locked environment
+#   (`dockerfile` input, default docker/Dockerfile; Rust crates pass
+#   docker/Dockerfile.rust). The path is validated to stay inside the
+#   base checkout.
 #   Head checkout (pr/) is data only; its commit objects are fetched
 #   into the trusted repo and head code executes solely inside the
 #   WITNESS docker sandbox (no network, no secrets, read-only).
@@ -32,11 +35,15 @@ on:
       witness-version:
         description: "Exact witness-gate version to install from PyPI (pinned, never a range)"
         type: string
-        default: "0.2.0"
+        default: "0.3.0"
       sandbox-image:
-        description: "Locked sandbox image (pin by digest). Empty: build trusted/docker/Dockerfile from the base checkout."
+        description: "Locked sandbox image (pin by digest). Empty: build the dockerfile input from the base checkout."
         type: string
         default: ""
+      dockerfile:
+        description: "Dockerfile path inside the BASE checkout, used when sandbox-image is empty (Rust crates: docker/Dockerfile.rust)"
+        type: string
+        default: "docker/Dockerfile"
       python-version:
         description: "Python version for the verifier process"
         type: string
@@ -122,18 +129,36 @@ jobs:
       - name: Prepare locked sandbox image
         env:
           SANDBOX_IMAGE: ${{ inputs.sandbox-image }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
         run: |
           if [ -n "$SANDBOX_IMAGE" ]; then
             docker pull "$SANDBOX_IMAGE"
             echo "IMAGE=$SANDBOX_IMAGE" >> "$GITHUB_ENV"
-          elif [ -f trusted/docker/Dockerfile ]; then
-            docker build -t witness-runner:latest -f trusted/docker/Dockerfile trusted
-            echo "IMAGE=witness-runner:latest" >> "$GITHUB_ENV"
-          else
-            echo "no sandbox-image input and no docker/Dockerfile in base checkout:" >&2
+            exit 0
+          fi
+          # The dockerfile input comes from the caller (base branch),
+          # but keep it inside the base checkout regardless: no
+          # absolute paths, no traversal out of trusted/.
+          case "$DOCKERFILE" in
+            /*|*..*)
+              echo "dockerfile input must be a relative path inside the base checkout: $DOCKERFILE" >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -f "trusted/$DOCKERFILE" ]; then
+            echo "no sandbox-image input and no $DOCKERFILE in base checkout:" >&2
             echo "the locked environment must come from base, never from the PR" >&2
             exit 1
           fi
+          # Tag with the adapter's default image name so logs and the
+          # report's env lock read the same as a local run. The
+          # explicit --image below is what actually selects it.
+          case "$DOCKERFILE" in
+            *Dockerfile.rust) tag="witness-runner-rust:latest" ;;
+            *) tag="witness-runner:latest" ;;
+          esac
+          docker build -t "$tag" -f "trusted/$DOCKERFILE" trusted
+          echo "IMAGE=$tag" >> "$GITHUB_ENV"
 
       - name: Verify PR head against PR base contract
         id: witness

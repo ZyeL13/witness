@@ -1,0 +1,39 @@
+{
+  "verdict": "PASS",
+  "exit_code": 0,
+  "base": "a362f27",
+  "head": "ac3a660",
+  "overlay": {
+    "spliced_mods": 26,
+    "test_files_overlaid": 5
+  },
+  "runs": {
+    "A": {
+      "collected": 306,
+      "passed": 306,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 53.2,
+      "rc": 0
+    },
+    "B": {
+      "collected": 306,
+      "passed": 306,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 268.8,
+      "rc": 0
+    },
+    "C": {
+      "collected": 306,
+      "passed": 306,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 41.9,
+      "rc": 0
+    }
+  },
+  "findings": [],
+  "run_tails": {},
+  "report_digest_sha256": "fe3b402ee8c3345f202061e38c2a9d90e8c4607fd2ec728119be6c53130f2fe8"
+}

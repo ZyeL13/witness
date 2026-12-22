@@ -1,0 +1,68 @@
+# Locked sandbox environment for WITNESS docker mode, Rust adapter
+# (v0.3). Build from the BASE branch only, never from PR-controlled
+# files, and tag it as the adapter's default image name:
+#
+#   docker build -t witness-runner-rust:latest -f docker/Dockerfile.rust .
+#
+# (`--image` overrides the default; the reusable workflow builds this
+# file when called with `dockerfile: docker/Dockerfile.rust`.)
+#
+# The verifier process runs OUTSIDE this container; the image only
+# needs the Rust toolchain (cargo/rustc) and git. No Python, no
+# pytest: nothing in the Rust execution path runs Python inside the
+# sandbox. Add system libraries your crate's build scripts or tests
+# link against here, pinned, so the locked environment matches base.
+#
+# Base image pinned by digest. The digest below was verified against
+# the Docker Hub registry API on 2026-12-22 (manifest digest for the
+# `1.100-slim-bookworm` tag of library/rust). When bumping the
+# toolchain, re-resolve the new tag's digest the same way and update
+# tag + digest together; never pin by tag alone.
+FROM rust:1.100-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a
+
+# git: crates whose build scripts or tests shell out to git need it in
+# the locked environment. ca-certificates is deliberately NOT added:
+# builds run offline (below), so nothing in the sandbox should be
+# making TLS connections.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+
+# Offline cargo, by construction:
+# - CARGO_NET_OFFLINE=true makes cargo fail instead of fetching. The
+#   sandbox also runs with --network=none, so a fetch would fail
+#   anyway; offline mode turns that into a fast, legible error.
+# - This assumes dependencies are already available without network:
+#   either vendored into the repo (`cargo vendor`, with the printed
+#   source-replacement snippet committed in base as
+#   .cargo/config.toml -- a protected path, so a PR cannot redirect
+#   it) or pre-fetched into the image at build time by the
+#   maintainers (e.g. `cargo fetch --locked` against the base
+#   Cargo.lock in a build stage). A PR that adds a dependency cannot
+#   pass until the base image/vendor tree is rebuilt; Cargo.toml and
+#   Cargo.lock are protected paths, so that change blocks for review
+#   instead of silently fetching new code.
+# - CARGO_INCREMENTAL=0: per-run target dirs are isolated and
+#   disposable (a shared target dir is a cache-poisoning surface --
+#   see rust-spike/SPIKE.md), so incremental artifacts buy nothing
+#   and only add nondeterminism.
+# - CARGO_TERM_COLOR=never keeps compiler output parseable and the
+#   report digest stable.
+ENV CARGO_NET_OFFLINE=true \
+    CARGO_INCREMENTAL=0 \
+    CARGO_TERM_COLOR=never
+
+# Non-root: the WITNESS supervisor already forces `--user 65534:65534`
+# (nobody) with --cap-drop=ALL and a read-only rootfs, so no USER
+# directive is needed for the gate itself -- and none is set, so a
+# maintainer debugging the image interactively is not surprised. The
+# toolchain under /usr/local/cargo and /usr/local/rustup is
+# world-readable/executable in the upstream image, which is what lets
+# uid 65534 run cargo without a writable CARGO_HOME. Everything cargo
+# writes (CARGO_TARGET_DIR, registry locks) must land in the writable
+# areas the supervisor provides (/tmp tmpfs, /out bind mount); size
+# policy `sandbox.tmpfs_mb` for a full cold build's target dir, not
+# for test output. Do not bake a prebuilt target/ cache into this
+# image: artifacts built from anything but the run's own snapshot
+# reintroduce the poisoning surface the per-run isolation removes.
+CMD ["cargo", "--version"]

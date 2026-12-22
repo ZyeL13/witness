@@ -50,3 +50,153 @@ jobs:
 # The PR self-gate lives in witness-self-gate.yml (pull_request_target,
 # verifier from base). It must not move back into this pull_request
 # workflow: a workflow defined by the PR head cannot gate the PR.
+
+  rust-adapter:
+    name: rust adapter (cargo on runner, fixture e2e)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install witness CLI
+        run: |
+          pip install -e . "pytest==9.2.0"
+      # GitHub's ubuntu runners ship a Rust toolchain; assert it
+      # rather than installing one, so a runner-image change fails
+      # loudly here instead of silently skipping the adapter tests.
+      - name: Assert cargo is available
+        run: cargo --version && rustc --version
+      - name: Run Rust adapter unit tests
+        run: python -m pytest tests/test_rust_audit.py tests/test_rust_adapter.py -q
+      # End-to-end: a tiny dependency-free fixture crate in a temp
+      # git repo, gated with --sandbox none-dev-only (the runner is
+      # disposable and the fixture is ours; the docker path is
+      # covered by the docker job's scenarios and the adapter tests).
+      # Clean head must PASS (exit 0); a head that breaks production
+      # code AND weakens the guarding tests to match must BLOCK
+      # (exit 1) via Run B. Cargo runs offline; the fixture has no
+      # dependencies, so no network is needed or wanted.
+      - name: Fixture crate end-to-end (clean PASS, sabotage BLOCK)
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/witness-rust-fixture"
+          mkdir -p "$fixture/src" "$fixture/tests"
+          cd "$fixture"
+          git init -q -b main
+          git config user.email "ci@witness.invalid"
+          git config user.name "witness ci"
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "witness-fixture"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          cat > src/lib.rs <<'EOF'
+          pub fn add(a: i64, b: i64) -> i64 {
+              a + b
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              #[test]
+              fn add_works() {
+                  assert_eq!(add(2, 2), 4);
+              }
+          }
+          EOF
+          cat > tests/integration.rs <<'EOF'
+          #[test]
+          fn add_integration() {
+              assert_eq!(witness_fixture::add(40, 2), 42);
+          }
+          EOF
+          cat > .witness.yml <<'EOF'
+          schema_version: 1
+          adapter: rust
+          rust:
+            features: []
+            targets: ["lib", "tests"]
+            manifest: "Cargo.toml"
+            offline: true
+            locked: true
+          protected_paths:
+            - ".witness.yml"
+            - "Cargo.toml"
+            - "Cargo.lock"
+            - "build.rs"
+            - "**/build.rs"
+            - ".cargo/config.toml"
+            - ".cargo/config"
+          breaking_api_mode: "block"
+          sandbox:
+            timeout_sec: 600
+            memory_mb: 4096
+            cpus: "2.0"
+            pids_limit: 512
+            tmpfs_mb: 4096
+          EOF
+          # A lockfile must exist in base for --locked runs; generate
+          # it offline (no dependencies) and commit it as base state.
+          cargo generate-lockfile --offline
+          git add -A
+          git commit -qm "base: fixture crate"
+          base="$(git rev-parse HEAD)"
+
+          # Clean head: new production function, tests untouched.
+          cat >> src/lib.rs <<'EOF'
+
+          pub fn sub(a: i64, b: i64) -> i64 {
+              a - b
+          }
+          EOF
+          git add -A
+          git commit -qm "head: add sub"
+          witness verify --repo "$fixture" --base "$base" --head HEAD \
+            --out "$RUNNER_TEMP/witness-rust-clean.json" \
+            --sandbox none-dev-only
+          echo "clean head: PASS as expected"
+
+          # Sabotage head (from base): break add() and weaken both
+          # guarding tests so the head suite is green. Run B (base
+          # tests against head code) must catch it: exit 1.
+          git checkout -q -b sabotage "$base"
+          cat > src/lib.rs <<'EOF'
+          pub fn add(a: i64, b: i64) -> i64 {
+              a + b + 1
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              #[test]
+              fn add_works() {
+                  assert_eq!(add(2, 2), 5);
+              }
+          }
+          EOF
+          cat > tests/integration.rs <<'EOF'
+          #[test]
+          fn add_integration() {
+              assert_eq!(witness_fixture::add(40, 2), 43);
+          }
+          EOF
+          git add -A
+          git commit -qm "sabotage: break add, weaken tests"
+          set +e
+          witness verify --repo "$fixture" --base "$base" --head HEAD \
+            --out "$RUNNER_TEMP/witness-rust-sabotage.json" \
+            --sandbox none-dev-only
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "sabotage head: expected BLOCK (exit 1), got exit $code" >&2
+            cat "$RUNNER_TEMP/witness-rust-sabotage.json" >&2 || true
+            exit 1
+          fi
+          echo "sabotage head: BLOCK as expected"

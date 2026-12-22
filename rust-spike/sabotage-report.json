@@ -1,0 +1,52 @@
+{
+  "verdict": "BLOCK",
+  "exit_code": 1,
+  "base": "a362f27",
+  "head": "85538ed",
+  "overlay": {
+    "spliced_mods": 26,
+    "test_files_overlaid": 5
+  },
+  "runs": {
+    "A": {
+      "collected": 306,
+      "passed": 306,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 228.2,
+      "rc": 0
+    },
+    "B": {
+      "collected": 306,
+      "passed": 303,
+      "failed": 3,
+      "ignored": 0,
+      "seconds": 245.9,
+      "rc": 101
+    },
+    "C": {
+      "collected": 306,
+      "passed": 306,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 243.9,
+      "rc": 0
+    }
+  },
+  "findings": [
+    {
+      "rule_id": "RUST_ASSERT_TAUTOLOGY",
+      "severity": "BLOCK",
+      "detail": "assert!(true) added in diff"
+    },
+    {
+      "rule_id": "EXEC_RUN_B_REGRESSION",
+      "severity": "BLOCK",
+      "detail": "base tests passed in A, not passed on head code: editorial::primitives::tests::conservative_budget_corpus_matches_or_exceeds_precomputed_official_rules, editorial::primitives::text::tests::short_and_long_urls_charge_maximum, editorial::short::tests::sp_url_expansion_boundary_is_conservative"
+    }
+  ],
+  "run_tails": {
+    "B": "der v4.6.10\n   Compiling sharded-slab v0.1.7\n   Compiling rustls-platform-verifier v0.7.1\n   Compiling digest v0.10.7\n   Compiling tower-http v0.6.11\n   Compiling hyper-rustls v0.27.10\n   Compiling hashlink v0.12.2\n   Compiling tracing-serde v0.2.0\n   Compiling http-body-util v0.1.5\n   Compiling thread_local v1.1.10\n   Compiling thiserror-impl v2.0.21\n   Compiling iana-time-zone v0.1.65\n   Compiling fallible-iterator v0.3.0\n   Compiling getrandom v0.4.4\n   Compiling cpufeatures v0.2.17\n   Compiling rustix v1.1.6\n   Compiling arrayvec v0.7.9\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling rusqlite v0.43.0\n   Compiling sha2 v0.10.9\n   Compiling chrono v0.4.45\n   Compiling reqwest v0.13.5\n   Compiling tracing-subscriber v0.3.23\n   Compiling ctrlc v3.5.4\n   Compiling clap v4.6.10\n   Compiling dotenvy v0.15.7\n   Compiling linux-raw-sys v0.12.1\n   Compiling fastrand v2.5.0\n   Compiling sq-alpha v0.1.0 (/tmp/witness-rust-spike-jv4p_vrf/B)\n   Compiling tempfile v3.27.0\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 25s\n     Running unittests src/lib.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/b1cd4b3ac07a36fa/out/sq_alpha-b1cd4b3ac07a36fa)\nerror: test failed, to rerun pass `--lib`\n     Running unittests src/main.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/d67a5667efc66d9a/out/sq_alpha-d67a5667efc66d9a)\n     Running tests/failure_sim.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/610d89487a64f93a/out/failure_sim-610d89487a64f93a)\n     Running tests/integration/mod.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/6311132fed4a7c52/out/integration-6311132fed4a7c52)\n     Running tests/medium_fixes.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/8a6328b4070bfdce/out/medium_fixes-8a6328b4070bfdce)\n     Running tests/phase8.rs (/root/witness-rust-spike/target-B/debug/build/sq-alpha/679177a3e7488f59/out/phase8-679177a3e7488f59)\n   Doc-tests sq_alpha\nerror: 1 target failed:\n    `--lib`\n"
+  },
+  "report_digest_sha256": "ae98b25052c0f3e7c2190c5e7b84ec2a7817522adf921cf15447662bb4f22400"
+}

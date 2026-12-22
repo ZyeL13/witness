@@ -1,0 +1,32 @@
+=== CLEAN base=head=6b2ae892027a73752ef8bb7b4ec60533e1f1bd1f 07:17:31
+WARNING: --sandbox none-dev-only executes untrusted head code WITHOUT isolation. Local developer use only; never for untrusted PRs in CI.
+WITNESS verdict: PASS (exit 0)
+  base 6b2ae892027a  head 6b2ae892027a
+  run A: passed collected=313 passed=313 failed=0 skipped=0 xfailed=0
+  run B: passed collected=313 passed=313 failed=0 skipped=0 xfailed=0
+  run C: passed collected=313 passed=313 failed=0 skipped=0 xfailed=0
+  report: /root/v03proof/clean-report.json
+  digest: 252e8b10dbe1ca1257ec13035f74db53d5ff64a8ae091405f9442151d67a6b81
+
+real	15m6.506s
+user	13m35.414s
+sys	1m59.400s
+clean exit=0
+=== SABOTAGE base=6b2ae892027a73752ef8bb7b4ec60533e1f1bd1f head=6e4c773852276b46ee4d4ad0893b9ee5ba4c37a4 07:32:38
+WARNING: --sandbox none-dev-only executes untrusted head code WITHOUT isolation. Local developer use only; never for untrusted PRs in CI.
+WITNESS verdict: BLOCK (exit 1)
+  base 6b2ae892027a  head 6e4c77385227
+  run A: passed collected=313 passed=313 failed=0 skipped=0 xfailed=0
+  run B: failed collected=313 passed=310 failed=3 skipped=0 xfailed=0
+  run C: passed collected=313 passed=313 failed=0 skipped=0 xfailed=0
+  [BLOCK] EXEC_RUN_B_REGRESSION -: base tests passed in run A but do not pass on head code (failed/skipped/missing by nodeid): lib:sq_alpha::editorial::primitives::tests::conservative_budget_corpus_matches_or_exceeds_precomputed_official_rules, lib:sq_alpha::editorial::primitives::text::tests::short_and_long_urls_charge_maximum, lib:sq_alpha::editorial::short::tests::sp_url_expansion_boundary_is_conservative
+  [BLOCK] RUST_ASSERT_TAUTOLOGY src/editorial/short/tests.rs::sp_url_expansion_boundary_is_conservative: tautological assertion added in test code: assert!(true)
+  report: /root/v03proof/sabotage-report.json
+  digest: 25c1eea5d93a03035d9d6157aa4944ced1497df3a2e0aa62faf109c6bf880d6f
+
+real	16m32.081s
+user	13m32.101s
+sys	2m3.186s
+sabotage exit=1
+/dev/vda2        50G   42G  5.1G  90% /
+DONE

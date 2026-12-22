@@ -17,6 +17,8 @@
 #   2026-12-02 (startup_failure). Configure a scoped repository
 #   Actions policy allowing the event for this workflow file only;
 #   README "GitHub Actions" has the exact API call.
+# - NOTE: 0.3.0 is not published yet (PyPI Trusted Publishing
+#   pending); these pins take effect at release.
 # - A manual two-job model (sandbox executor + trusted orchestrator
 #   reading the report artifact) is documented in the README for
 #   repos that cannot use reusable workflows.
@@ -31,8 +33,10 @@ permissions:
 
 jobs:
   witness:
-    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.2.0
+    uses: ZyeL13/witness/.github/workflows/witness-verify.yml@v0.3.0
     with:
-      witness-version: "0.2.0"
+      witness-version: "0.3.0"
       # sandbox-image: ghcr.io/you/witness-runner@sha256:...  # or omit
-      # to build docker/Dockerfile from the base checkout
+      # to build docker/Dockerfile from the base checkout. Rust crates
+      # (adapter: rust, see examples/rust-witness.yml) instead pass:
+      # dockerfile: docker/Dockerfile.rust

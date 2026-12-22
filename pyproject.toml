@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "witness-gate"
-version = "0.2.0"
-description = "Deterministic, fail-closed PR integrity gate: proves whether a diff violates the base contract (no LLM reviewer)."
+version = "0.3.0"
+description = "Deterministic, fail-closed PR integrity gate for Python/pytest and Rust/cargo: proves whether a diff violates the base contract (no LLM reviewer)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -19,6 +19,8 @@ keywords = [
     "pytest",
     "ai-agents",
     "test-weakening",
+    "rust",
+    "cargo",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -27,6 +29,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Rust",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
