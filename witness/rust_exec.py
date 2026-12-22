@@ -572,10 +572,57 @@ def build_rust_docker_command(
     ]
 
 
+def _rustup_home() -> str | None:
+    """Operator's RUSTUP_HOME, for rustup-shim cargo/rustc binaries.
+
+    On most dev machines and CI runners `cargo` on PATH is a rustup
+    proxy that resolves the toolchain via $RUSTUP_HOME or
+    $HOME/.rustup. The none-dev-only run env sets HOME to scratch
+    (isolation), which breaks the proxy (cargo exits 1 before doing
+    anything; proven on the GitHub runner and the proof VPS).
+    RUSTUP_HOME is operator-controlled, never PR-controlled (policy
+    comes from base, env from the operator), so passing the
+    operator's own value through does not widen the PR's reach.
+    Returns None when no rustup home is resolvable (real cargo
+    binary, e.g. the Docker image, needs none).
+    """
+    env_value = os.environ.get("RUSTUP_HOME")
+    if env_value:
+        return env_value
+    candidate = Path.home() / ".rustup"
+    if candidate.is_dir():
+        return str(candidate)
+    return None
+
+
+def none_dev_env(scratch: Path, policy: Policy) -> dict[str, str]:
+    """Environment for none-dev-only cargo runs, built from scratch:
+    RUSTFLAGS / RUSTDOCFLAGS / CARGO_BUILD_RUSTFLAGS and friends are
+    cleared by construction, never inherited. Only PATH and the
+    operator's RUSTUP_HOME (rustup-shim resolution) pass through."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(scratch),
+        "TMPDIR": str(scratch),
+        "CARGO_TARGET_DIR": str(scratch / "target"),
+        "CARGO_HOME": policy.rust.cargo_home or str(scratch / "cargo-home"),
+        "CARGO_TERM_COLOR": "never",
+        "CARGO_INCREMENTAL": "0",
+        "RUST_BACKTRACE": "0",
+    }
+    rustup_home = _rustup_home()
+    if rustup_home:
+        env["RUSTUP_HOME"] = rustup_home
+    return env
+
+
 def toolchain_versions() -> dict[str, str]:
     """cargo/rustc --version for env_lock (none-dev-only). Best effort."""
     versions = {}
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
+    rustup_home = _rustup_home()
+    if rustup_home:
+        env["RUSTUP_HOME"] = rustup_home
     for tool in ("cargo", "rustc"):
         try:
             proc = subprocess.run(
@@ -684,19 +731,7 @@ def run_once_rust(
                 cwd = None
             elif sandbox == "none-dev-only":
                 cmd = argv
-                # Built from scratch: RUSTFLAGS / RUSTDOCFLAGS /
-                # CARGO_BUILD_RUSTFLAGS and friends are cleared by
-                # construction, never inherited.
-                env = {
-                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                    "HOME": str(scratch),
-                    "TMPDIR": str(scratch),
-                    "CARGO_TARGET_DIR": str(scratch / "target"),
-                    "CARGO_HOME": policy.rust.cargo_home or str(scratch / "cargo-home"),
-                    "CARGO_TERM_COLOR": "never",
-                    "CARGO_INCREMENTAL": "0",
-                    "RUST_BACKTRACE": "0",
-                }
+                env = none_dev_env(scratch, policy)
                 cwd = snapshot
             else:
                 raise ValueError(f"unknown sandbox {sandbox!r}")

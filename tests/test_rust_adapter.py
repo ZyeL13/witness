@@ -900,3 +900,31 @@ def test_rust_cargo_home_policy():
             pass
         else:
             raise AssertionError(f"accepted {bad!r}")
+
+
+def test_none_dev_env_passes_operator_rustup_home(tmp_path, monkeypatch):
+    """Regression (CI run 51004924942): cargo on PATH is usually a
+    rustup proxy; scratch HOME broke toolchain resolution and cargo
+    exited 1. Operator RUSTUP_HOME must pass through, build flags
+    must not."""
+    monkeypatch.setenv("RUSTUP_HOME", "/home/operator/.rustup")
+    monkeypatch.setenv("RUSTFLAGS", "-C link-arg=evil")
+    policy = load_policy(RUST_POLICY.encode())
+    env = rust_exec.none_dev_env(tmp_path, policy)
+    assert env["RUSTUP_HOME"] == "/home/operator/.rustup"
+    assert env["HOME"] == str(tmp_path)
+    assert "RUSTFLAGS" not in env
+
+
+def test_none_dev_env_rustup_home_fallback_and_absence(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUSTUP_HOME", raising=False)
+    policy = load_policy(RUST_POLICY.encode())
+    # Operator home with a .rustup dir: resolved from there.
+    (tmp_path / ".rustup").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = rust_exec.none_dev_env(tmp_path / "scratch", policy)
+    assert env["RUSTUP_HOME"] == str(tmp_path / ".rustup")
+    # No rustup home anywhere: key absent (real cargo binary).
+    monkeypatch.setenv("HOME", str(tmp_path / "nope"))
+    env = rust_exec.none_dev_env(tmp_path / "scratch", policy)
+    assert "RUSTUP_HOME" not in env
